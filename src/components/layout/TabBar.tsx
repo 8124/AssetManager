@@ -1,9 +1,10 @@
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Package } from 'lucide-react';
+import { LayoutDashboard, Package, Plane } from 'lucide-react';
 
 const TABS = [
   { path: '/', label: '首页', icon: LayoutDashboard, end: true },
   { path: '/physical', label: '实物', icon: Package, end: false },
+  { path: '/travel', label: '旅行', icon: Plane, end: false },
 ];
 
 export function TabBar() {

@@ -81,43 +81,11 @@ export default function OverviewSection({
             onClick={onRecordsClick}
           />
 
-          {/* 最近更新：较上一次记录的幅度 · 金额 */}
-          <StatCard
-            label={
-              latestDate
-                ? `较 ${prevDate ? formatMonthDay(prevDate) : '—'}`
-                : undefined
-            }
-            value={
-              latestDate
-                ? growthAmount != null
-                  ? (
-                      <>
-                        {growthAmount >= 0 ? '+' : '-'}¥{formatTotal(Math.abs(growthAmount))}
-                        <span className="ml-1.5 text-base md:text-lg font-bold opacity-70">
-                          （{Math.abs(growthPct).toFixed(1)}%）
-                        </span>
-                      </>
-                    )
-                  : '—'
-                : '暂无数据'
-            }
-            valueClass={
-              latestDate
-                ? growthPct > 0
-                  ? 'text-[#FF3B30]'
-                  : growthPct < 0
-                    ? 'text-[#34C759]'
-                    : 'text-foreground'
-                : 'text-xs text-muted-foreground font-normal'
-            }
-            icon={Clock}
-            accent="text-[#FF9500]"
-            bg="bg-[#FF9500]/10"
-          />
+          {/* 记录条数：条数 = recordline 条数，点开可修改 / 删除对应日期的数据 */}
+          <RecordSnapshotsCard recordLine={recordLine} />
         </div>
 
-        {/* 第二行：今年平均资产 + 今年变化 + 日期快照列表 */}
+        {/* 第二行：今年平均资产 + 今年变化 + 较上次涨跌幅 */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 md:gap-4 mt-3 md:mt-4">
           <StatCard
             label="今年平均资产"
@@ -149,8 +117,51 @@ export default function OverviewSection({
             bg="bg-[#5AC8FA]/10"
           />
 
-          {/* 日期快照列表：条数 = recordline 条数，支持修改 / 删除对应日期数据 */}
-          <RecordSnapshotsCard recordLine={recordLine} />
+          {/* 较上次：主数值为涨跌幅，金额放在标题行右侧，避免一行挤不下被截断 */}
+          <StatCard
+            label={
+              latestDate ? (
+                <span className="flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    较 {prevDate ? formatMonthDay(prevDate) : '—'}
+                  </span>
+                  {growthAmount != null && (
+                    <span
+                      className={`shrink-0 tabular-nums ${
+                        growthAmount > 0
+                          ? 'text-[#FF3B30]'
+                          : growthAmount < 0
+                            ? 'text-[#34C759]'
+                            : 'text-muted-foreground'
+                      }`}
+                    >
+                      {growthAmount >= 0 ? '+' : '-'}¥
+                      {formatTotal(Math.abs(growthAmount))}
+                    </span>
+                  )}
+                </span>
+              ) : undefined
+            }
+            value={
+              latestDate
+                ? growthAmount != null
+                  ? `${growthPct > 0 ? '+' : growthPct < 0 ? '-' : ''}${Math.abs(growthPct).toFixed(1)}%`
+                  : '—'
+                : '暂无数据'
+            }
+            valueClass={
+              latestDate
+                ? growthPct > 0
+                  ? 'text-[#FF3B30]'
+                  : growthPct < 0
+                    ? 'text-[#34C759]'
+                    : 'text-foreground'
+                : 'text-xs text-muted-foreground font-normal'
+            }
+            icon={Clock}
+            accent="text-[#FF9500]"
+            bg="bg-[#FF9500]/10"
+          />
         </div>
       </div>
     </section>

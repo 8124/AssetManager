@@ -15,6 +15,8 @@ interface StatCardProps {
   bg?: string;
   /** 数值附加样式（如涨跌颜色） */
   valueClass?: string;
+  /** 数值下方的补充说明（如「已过 128 天」） */
+  hint?: ReactNode;
   /** 卡片高度，默认 h-[120px] */
   heightClass?: string;
   /** 是否可点击（带 hover 动效） */
@@ -33,6 +35,7 @@ export function StatCard({
   accent,
   bg,
   valueClass = 'text-foreground',
+  hint,
   heightClass = 'h-[120px]',
   clickable = false,
   onClick,
@@ -57,6 +60,7 @@ export function StatCard({
                 {value}
               </p>
             )}
+            {hint && <p className="mt-1 text-[11px] text-muted-foreground">{hint}</p>}
           </div>
           {Icon && (
             <div

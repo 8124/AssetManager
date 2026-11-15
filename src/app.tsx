@@ -5,6 +5,7 @@ import FileStoreGate from '@/components/shared/FileStoreGate';
 import { Toaster } from '@/components/ui/sonner';
 import AssetsPage from '@/features/assets/AssetsPage';
 import PhysicalPage from '@/features/physical/PhysicalPage';
+import TravelPage from '@/features/travel/TravelPage';
 import NotFoundPage from '@/pages/NotFoundPage';
 
 export default function App() {
@@ -20,6 +21,7 @@ export default function App() {
           <Route element={<AppLayout />}>
             <Route index element={<AssetsPage />} />
             <Route path="physical" element={<PhysicalPage />} />
+            <Route path="travel" element={<TravelPage />} />
           </Route>
           <Route path="*" element={<NotFoundPage />} />
         </Routes>

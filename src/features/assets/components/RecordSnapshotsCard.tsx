@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CalendarClock, Edit2, Trash2, Plus, X } from 'lucide-react';
+import { CalendarClock, CalendarPlus, Edit2, Trash2, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { StatCard } from '@/components/shared/StatCard';
 import { Button } from '@/components/ui/button';
@@ -29,13 +29,16 @@ import {
   todayString,
   type IRecordLineEntry,
 } from '@/domain/asset';
-import { deleteRecordLineEntry, updateRecordLineEntry } from '../hooks';
+import { createRecordLineEntry, deleteRecordLineEntry, updateRecordLineEntry } from '../hooks';
 
 interface RecordSnapshotsCardProps {
   recordLine: IRecordLineEntry[];
 }
 
 interface EditingState {
+  /** create = 补录一条新的历史数据；edit = 修改已有某天 */
+  mode: 'create' | 'edit';
+  /** 编辑时的原日期；新增时为空串 */
   prevDate: string;
   date: string;
   /** 类别 → 金额输入框文本 */
@@ -67,7 +70,18 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
     for (const [cat, val] of Object.entries(entry.categories)) {
       amounts[cat] = String(val);
     }
-    setEditing({ prevDate: entry.date, date: entry.date, amounts });
+    setEditing({ mode: 'edit', prevDate: entry.date, date: entry.date, amounts });
+    setNewCategory('');
+  };
+
+  /** 新增一条历史数据：类别沿用最近一次快照，金额留空由用户填 */
+  const startCreate = () => {
+    const latest = sorted[0];
+    const amounts: Record<string, string> = {};
+    if (latest) {
+      for (const cat of Object.keys(latest.categories)) amounts[cat] = '';
+    }
+    setEditing({ mode: 'create', prevDate: '', date: '', amounts });
     setNewCategory('');
   };
 
@@ -146,11 +160,16 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
         .toFixed(2),
     };
     try {
-      updateRecordLineEntry(editing.prevDate, next);
-      toast.success('历史数据已更新');
+      if (editing.mode === 'create') {
+        createRecordLineEntry(next);
+        toast.success(`${next.date} 的历史数据已新增`);
+      } else {
+        updateRecordLineEntry(editing.prevDate, next);
+        toast.success('历史数据已更新');
+      }
       setEditing(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新失败');
+      toast.error(err instanceof Error ? err.message : '保存失败');
     }
   };
 
@@ -242,6 +261,19 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
               </ul>
             )}
           </div>
+
+          {/* 新增历史记录：补录过去某一天的资产数据 */}
+          <div className="px-6 py-3 border-t border-border/40">
+            <Button
+              type="button"
+              variant="secondary"
+              className="w-full"
+              onClick={startCreate}
+            >
+              <CalendarPlus className="size-4 mr-1.5" />
+              新增历史记录
+            </Button>
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -252,9 +284,13 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
       >
         <DialogContent className="sm:max-w-[440px]">
           <DialogHeader>
-            <DialogTitle>修改历史数据</DialogTitle>
+            <DialogTitle>
+              {editing?.mode === 'create' ? '新增历史数据' : '修改历史数据'}
+            </DialogTitle>
             <DialogDescription>
-              调整该日期下各资产类别的金额，保存后柱状图与变化图同步更新
+              {editing?.mode === 'create'
+                ? '补录过去某一天的资产数据，保存后会出现在历史列表与趋势图中'
+                : '调整该日期下各资产类别的金额，保存后柱状图与变化图同步更新'}
             </DialogDescription>
           </DialogHeader>
 
@@ -351,7 +387,7 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
                   className="bg-[#007AFF] hover:bg-[#0066CC]"
                   onClick={handleSaveEdit}
                 >
-                  保存修改
+                  {editing.mode === 'create' ? '新增记录' : '保存修改'}
                 </Button>
               </DialogFooter>
             </div>

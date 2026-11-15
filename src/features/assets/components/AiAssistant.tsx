@@ -28,7 +28,9 @@ import {
   saveModel,
   type OllamaModel,
 } from '@/features/ai/config';
-import { buildLedgerDigest, type LedgerStats } from '@/features/ai/ledgerDigest';
+import { buildLedgerDigest, type LedgerDigest, type LedgerStats } from '@/features/ai/ledgerDigest';
+import { buildTravelDigest, type TravelDigest, type TravelStats } from '@/features/ai/travelDigest';
+import { loadTripsForAi } from '@/features/travel/loadTrips';
 import { buildSystemPrompt, QUICK_QUESTIONS, WELCOME_MESSAGE } from '@/features/ai/prompt';
 
 interface ChatMessage {
@@ -126,6 +128,7 @@ export default function AiAssistant() {
   const [model, setModel] = useState<string>(() => getSavedModel() || DEFAULT_MODEL);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [stats, setStats] = useState<LedgerStats | null>(null);
+  const [travelStats, setTravelStats] = useState<TravelStats | null>(null);
   const [pendingImage, setPendingImage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -135,13 +138,16 @@ export default function AiAssistant() {
   const autoScrollRef = useRef(true);
   const frameRef = useRef(0);
 
-  /** 读取账本统计（只用于界面展示「已加载多少数据」） */
+  /** 读取账本 + 旅行统计（只用于界面展示「已加载多少数据」） */
   const refreshStats = useCallback(() => {
     try {
       setStats(buildLedgerDigest().stats);
     } catch {
       setStats(null);
     }
+    void loadTripsForAi()
+      .then((trips) => setTravelStats(buildTravelDigest(trips).stats))
+      .catch(() => setTravelStats(null));
   }, []);
 
   /** 探测 Ollama + 拉模型列表 + 预热模型 */
@@ -224,13 +230,21 @@ export default function AiAssistant() {
       const text = (overrideText ?? input).trim();
       if (!text || loading) return;
 
-      // 每次提问都重新读取账本，保证分析的是最新数据
-      let digest;
+      // 每次提问都重新读取账本与旅行记录，保证分析的是最新数据
+      let digest: LedgerDigest | null = null;
       try {
         digest = buildLedgerDigest();
         setStats(digest.stats);
       } catch {
         digest = null;
+      }
+
+      let travel: TravelDigest | null = null;
+      try {
+        travel = buildTravelDigest(await loadTripsForAi());
+        setTravelStats(travel.stats);
+      } catch {
+        travel = null;
       }
 
       const userMsg: ChatMessage = {
@@ -247,9 +261,7 @@ export default function AiAssistant() {
       autoScrollRef.current = true;
 
       try {
-        const systemPrompt = digest
-          ? buildSystemPrompt(digest)
-          : '你是个人资产分析助手。当前账本尚未加载，请告知用户先在页面上打开一个账本文件。';
+        const systemPrompt = buildSystemPrompt(digest, travel);
 
         // 历史消息：去掉空内容、去掉图片（视觉输入对当前模型不可靠，且占用上下文）
         const historyPayload = history
@@ -559,6 +571,9 @@ export default function AiAssistant() {
               已加载 {stats.recordCount} 条资产 · {stats.snapshotCount} 个快照 ·{' '}
               {stats.categoryCount} 个类别
               {stats.physicalCount > 0 ? ` · ${stats.physicalCount} 件物品` : ''}
+              {travelStats && travelStats.tripCount > 0
+                ? ` · ${travelStats.tripCount} 趟旅行`
+                : ''}
             </span>
           ) : (
             <span>尚未读取到账本</span>
@@ -665,7 +680,7 @@ export default function AiAssistant() {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="问问你的账本…"
+              placeholder="问问账本或旅行记录…"
               disabled={loading}
               className="flex-1 h-10 px-3.5 rounded-xl bg-muted/60 text-sm text-foreground placeholder:text-muted-foreground/60 outline-none focus:ring-2 focus:ring-[#007AFF]/30 focus:bg-white transition-all disabled:opacity-50"
             />
