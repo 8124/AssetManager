@@ -1,12 +1,14 @@
 /**
- * 本地 JSON 文件存储模块（仅 Chrome / Edge 支持）
+ * 账本存储（服务端优先，本地兜底）
  *
- * 基于 File System Access API，直接操作 JSON 数据文件：
- * - 支持多账本：每个账本对应一个独立的 JSON 文件
- * - 文件句柄持久化到 IndexedDB，下次打开自动恢复并请求权限
- * - 数据变更后防抖自动写回文件
+ * 两种模式：
+ * 1. server —— 有本地后端（`npm run dev` 起的 vite 中间件 `/api/ledger`）时，
+ *    数据存在 Mac 上的 `data/ledgers.json`，同一局域网的电脑和手机共用同一份账本，
+ *    都能改。写操作防抖 400ms 落盘，另外每 5 秒轮询一次版本号，别的设备改完这里自动刷新。
+ * 2. local  —— 没有后端（例如把 dist 静态部署到网上）时，退回浏览器 localStorage 快照，
+ *    行为和以前一致，只是数据不再跨设备。
  *
- * 不支持 Safari / Firefox，这些浏览器会提示使用 Chrome。
+ * 对外接口保持和旧版一致（组件都按 `localFileStore.xxx` 调用），内部换成后端实现。
  */
 
 import { genId } from '@/lib/id';
@@ -23,30 +25,10 @@ import {
   type IPhysicalItem,
   type IPhysicalIcon,
 } from '@/domain/physical';
+import * as api from './remoteApi';
+import { AuthError, type ILedgerMeta } from './remoteApi';
 
-/* ============ 类型扩展 ============ */
-
-type FileSystemFileHandleLike = {
-  name: string;
-  getFile(): Promise<File>;
-  createWritable(): Promise<{
-    write(data: string): Promise<void>;
-    close(): Promise<void>;
-  }>;
-  requestPermission?(options: { mode: 'read' | 'readwrite' }): Promise<string>;
-  queryPermission?(options: { mode: 'read' | 'readwrite' }): Promise<string>;
-};
-
-type WindowWithFS = Window & {
-  showOpenFilePicker?: (options: {
-    multiple?: boolean;
-    types?: Array<{ description: string; accept: Record<string, string[]> }>;
-  }) => Promise<FileSystemFileHandleLike[]>;
-  showSaveFilePicker?: (options: {
-    suggestedName?: string;
-    types?: Array<{ description: string; accept: Record<string, string[]> }>;
-  }) => Promise<FileSystemFileHandleLike>;
-};
+export type { ILedgerMeta };
 
 /* ============ 数据结构 ============ */
 
@@ -58,19 +40,7 @@ export interface AppData {
   recordline: IRecordLineEntry[];
 }
 
-/** 账本元信息（不含文件句柄，可安全传给 UI） */
-export interface ILedgerMeta {
-  id: string;
-  name: string;
-  fileName: string;
-  createdAt: number;
-  lastOpenedAt: number;
-}
-
-/** 账本完整条目（含文件句柄，内部使用；新建账本/快照账本可无句柄） */
-interface ILedgerEntry extends ILedgerMeta {
-  handle?: FileSystemFileHandleLike;
-}
+type DataKey = keyof Omit<AppData, 'version'>;
 
 const DATA_VERSION = 1;
 
@@ -79,19 +49,6 @@ const DEFAULT_RATE: IExchangeRate = {
   updatedAt: Date.now(),
   source: 'auto',
 };
-
-type DataKey = keyof Omit<AppData, 'version'>;
-
-/* ============ IndexedDB 常量 ============ */
-
-const DB_NAME = 'asset-manager-db';
-const LEDGER_STORE = 'ledgers';
-const ACTIVE_LEDGER_KEY = 'active_ledger_id';
-const RATE_KEY_PREFIX = 'asset_exchange_rate_';
-/** 每个账本一份本地快照（防抖写入，刷新不丢数据；不再原地写文件，避免 crswap） */
-const SNAPSHOT_KEY_PREFIX = '__app_ledger_snapshot_';
-
-/* ============ 工具函数 ============ */
 
 export function createEmptyData(): AppData {
   return {
@@ -103,15 +60,56 @@ export function createEmptyData(): AppData {
   };
 }
 
-/* ============ 简洁导入格式解析 ============ */
+/* ============ 存储键 ============ */
+
+/** 当前打开的账本 id */
+const ACTIVE_KEY = '__app_active_ledger_id';
+/** 每个账本的本地快照（读盘加速 + 后端挂掉时的兜底） */
+const SNAPSHOT_PREFIX = '__app_ledger_snapshot_';
+/** local 模式的账本列表 */
+const LOCAL_LIST_KEY = '__app_local_ledgers';
+/** 旧数据是否已迁移到后端 */
+const MIGRATED_KEY = '__app_legacy_migrated_v1';
+/** 旧版（IndexedDB 账本）库名，仅迁移时读取 */
+const LEGACY_DB = 'asset-manager-db';
+const LEGACY_STORE = 'ledgers';
+
+/* ============ 导入格式解析（沿用旧逻辑，保证老 JSON 都能读） ============ */
+
+/**
+ * 规范化历史快照（recordline）。
+ * 旧文件 / 手改过的 JSON 里字段可能对不上（例如写成 totalCNY），
+ * 图表里会直接 Object.entries(undefined) 崩掉，所以这里统一兜底。
+ */
+function normalizeRecordLine(input: unknown): IRecordLineEntry[] {
+  if (!Array.isArray(input)) return [];
+  const result: IRecordLineEntry[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.date !== 'string' || !entry.date) continue;
+    const rawCategories = entry.categories;
+    const categories: Record<string, number> = {};
+    if (rawCategories && typeof rawCategories === 'object') {
+      for (const [key, value] of Object.entries(rawCategories as Record<string, unknown>)) {
+        const num = typeof value === 'number' ? value : Number(value);
+        if (Number.isFinite(num)) categories[key] = num;
+      }
+    }
+    const tolamount = Number.isFinite(Number(entry.tolamount))
+      ? Number(entry.tolamount)
+      : +Object.values(categories).reduce((sum, v) => sum + v, 0).toFixed(2);
+    result.push({ date: entry.date, categories, tolamount });
+  }
+  return result;
+}
 
 /**
  * 保证快照存在：导入的 JSON 若不带 recordline（或为空的旧文件），
  * 用当前持仓生成「今天」这一条快照，否则柱状图会整块空白。
- * 注意：历史快照一旦存在就完全保留，不再用记录回推覆盖。
  */
 function ensureRecordLine(data: AppData): AppData {
-  const line = Array.isArray(data.recordline) ? data.recordline : [];
+  const line = normalizeRecordLine(data.recordline);
   if (line.length > 0) return { ...data, recordline: line };
   const entry = summarizeRecords(data.asset_records ?? [], todayString());
   return { ...data, recordline: entry ? [entry] : [] };
@@ -128,7 +126,6 @@ function parseImportJSON(raw: string, rate: number): AppData {
   }
 
   if (parsed.version != null || Array.isArray(parsed.asset_records)) {
-    // 兼容旧/污染文件：asset_records 为空但 records 有数据时，优先用 records
     const hasRecordsField = Array.isArray(parsed.records) && parsed.records.length > 0;
     const assetRecordsEmpty = !Array.isArray(parsed.asset_records) || parsed.asset_records.length === 0;
     const recordsSource = hasRecordsField && assetRecordsEmpty ? parsed.records : (parsed.asset_records ?? []);
@@ -153,11 +150,6 @@ function parseImportJSON(raw: string, rate: number): AppData {
   throw new Error('无法识别的 JSON 格式');
 }
 
-/**
- * 解析资产记录币种（默认为人民币）：
- * - 优先读显式 currency 字段：USD/US/美元/美金/$ → 美元；其他/缺失 → 人民币
- * - currency 缺失时，按 category 中的"美元/USD"提示兜底（兼容旧账本用类别标记美元资产）
- */
 function resolveCurrency(r: Record<string, unknown>): 'CNY' | 'USD' {
   const raw = r.currency;
   if (typeof raw === 'string' && raw.trim()) {
@@ -187,7 +179,6 @@ function normalizeRecords(input: unknown[], rate: number): IAssetRecord[] {
         category,
         amount,
         currency,
-        // 人民币金额始终按「金额 × 币种汇率」重算，不信任文件中可能过时的 amountCNY
         amountCNY: computeAmountCNY(amount, currency, rate),
         date,
         createdAt: typeof r.createdAt === 'number' ? r.createdAt : now,
@@ -197,7 +188,6 @@ function normalizeRecords(input: unknown[], rate: number): IAssetRecord[] {
     .filter((r): r is IAssetRecord => r !== null);
 }
 
-/** 校验导入的 icon 是否为合法的 IPhysicalIcon 结构 */
 function isPhysicalIcon(value: unknown): value is IPhysicalIcon {
   if (!value || typeof value !== 'object') return false;
   const v = value as { type?: unknown; presetKey?: unknown };
@@ -215,7 +205,6 @@ function normalizePhysicalItems(input: unknown[]): IPhysicalItem[] {
       const name = typeof p.name === 'string' ? p.name : `物品${idx + 1}`;
       const price = typeof p.price === 'number' ? p.price : Number(p.price) || 0;
       const purchaseDate = typeof p.purchaseDate === 'string' && p.purchaseDate ? p.purchaseDate : new Date().toISOString().slice(0, 10);
-      // 精简 JSON / 旧账本可能没有 icon 字段：优先用合法 icon，否则按名称推断兜底
       const icon = isPhysicalIcon(p.icon) ? p.icon : inferIconFromName(name);
       return {
         id: typeof p.id === 'string' ? p.id : genId(),
@@ -229,163 +218,245 @@ function normalizePhysicalItems(input: unknown[]): IPhysicalItem[] {
     .filter((p): p is IPhysicalItem => p !== null);
 }
 
-/**
- * 将内部完整数据转换为精简导出格式：
- * - 输出 records 和 physical_items
- * - records 不含 currency 字段（默认人民币）
- * - id / amountCNY / createdAt / source / version / 汇率 等自动生成，不写入 JSON
- * - physical_items 保留 icon 字段（若用户设置了图标），保证导出再导入后图标不丢失
- */
-function toExportFormat(data: AppData): {
-  physical_items: Array<{ name: string; price: number; purchaseDate: string; icon?: IPhysicalIcon }>;
-  records: Array<{ name: string; category: string; amount: number; currency?: 'USD'; date: string }>;
-  recordline: IRecordLineEntry[];
-} {
-  return {
-    physical_items: data.physical_items.map((p) => ({
-      name: p.name,
-      price: p.price,
-      purchaseDate: p.purchaseDate,
-      ...(p.icon ? { icon: p.icon } : {}),
-    })),
-    records: data.asset_records.map((r) => ({
-      name: r.name,
-      category: r.category,
-      amount: r.amount,
-      // 币种默认人民币（省略）；非人民币记录显式写入 JSON 提示，便于再导入时正确换算
-      ...(r.currency === 'USD' ? { currency: 'USD' as const } : {}),
-      date: r.date,
-    })),
-    recordline: data.recordline,
+/** 把任意来源（后端 / 快照 / 导入）的数据规范成 AppData */
+function normalizeAppData(input: unknown): AppData {
+  const raw = input && typeof input === 'object' ? input : {};
+  const rate =
+    raw && typeof (raw as AppData).asset_exchange_rate?.rate === 'number'
+      ? (raw as AppData).asset_exchange_rate.rate
+      : DEFAULT_RATE.rate;
+  try {
+    return parseImportJSON(JSON.stringify(raw), rate);
+  } catch {
+    return createEmptyData();
+  }
+}
+
+/* ============ localStorage 小工具 ============ */
+
+function lsGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function lsSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* 容量满 / 隐私模式忽略 */
+  }
+}
+
+function lsRemove(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
+
+function lsKeys(): string[] {
+  try {
+    return Object.keys(localStorage);
+  } catch {
+    return [];
+  }
+}
+
+/* ============ 文件选择（电脑用 File System Access，手机用 input） ============ */
+
+async function pickJsonFile(): Promise<{ name: string; text: string }> {
+  const w = window as Window & {
+    showOpenFilePicker?: (opts: unknown) => Promise<Array<{ name: string; getFile(): Promise<File> }>>;
   };
-}
 
-/* ============ IndexedDB 账本存储 ============ */
+  if (typeof w.showOpenFilePicker === 'function') {
+    const [handle] = await w.showOpenFilePicker({
+      multiple: false,
+      types: [{ description: 'JSON 数据文件', accept: { 'application/json': ['.json'] } }],
+    });
+    const file = await handle.getFile();
+    return { name: handle.name, text: await file.text() };
+  }
 
-function openIDB(): Promise<IDBDatabase> {
+  // iOS Safari / Android Chrome 没有 showOpenFilePicker，用隐藏 input 兜底
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 3);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      const tx = req.transaction!;
-
-      // 清理旧版本 store
-      if (db.objectStoreNames.contains('dir-handles')) {
-        db.deleteObjectStore('dir-handles');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/json,.json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        reject(Object.assign(new Error('未选择文件'), { name: 'AbortError' }));
+        return;
       }
-
-      // 创建 ledgers store
-      if (!db.objectStoreNames.contains(LEDGER_STORE)) {
-        db.createObjectStore(LEDGER_STORE, { keyPath: 'id' });
-      }
-
-      // 从旧版 file-handles store 迁移数据
-      if (db.objectStoreNames.contains('file-handles')) {
-        const oldStore = tx.objectStore('file-handles');
-        const getReq = oldStore.get('asset-data-file');
-        getReq.onsuccess = () => {
-          const oldHandle = getReq.result as FileSystemFileHandleLike | undefined;
-          if (oldHandle) {
-            const ledgersStore = tx.objectStore(LEDGER_STORE);
-            const defaultLedger: ILedgerEntry = {
-              id: 'default',
-              name: '默认账本',
-              fileName: oldHandle.name || 'asset-data.json',
-              handle: oldHandle,
-              createdAt: Date.now(),
-              lastOpenedAt: Date.now(),
-            };
-            ledgersStore.put(defaultLedger);
-            localStorage.setItem(ACTIVE_LEDGER_KEY, 'default');
-          }
-          db.deleteObjectStore('file-handles');
-        };
-      }
+      resolve({ name: file.name, text: await file.text() });
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    input.oncancel = () => reject(Object.assign(new Error('已取消'), { name: 'AbortError' }));
+    input.click();
   });
 }
 
-async function idbGetAllLedgers(): Promise<ILedgerEntry[]> {
-  const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LEDGER_STORE, 'readonly');
-    const req = tx.objectStore(LEDGER_STORE).getAll();
-    req.onsuccess = () => resolve((req.result as ILedgerEntry[]) ?? []);
-    req.onerror = () => reject(req.error);
+/* ============ 旧数据迁移（IndexedDB 账本名 + localStorage 快照） ============ */
+
+interface LegacyLedger {
+  id: string;
+  name: string;
+  data: AppData;
+}
+
+async function readLegacyNames(): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    const factory = indexedDB as IDBFactory & { databases?: () => Promise<Array<{ name?: string }>> };
+    if (typeof factory.databases === 'function') {
+      const dbs = await factory.databases();
+      if (!dbs.some((d) => d.name === LEGACY_DB)) return map;
+    }
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(LEGACY_DB);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const entries = await new Promise<Array<{ id?: string; name?: string }>>((resolve) => {
+      try {
+        const tx = db.transaction(LEGACY_STORE, 'readonly');
+        const req = tx.objectStore(LEGACY_STORE).getAll();
+        req.onsuccess = () => resolve((req.result as Array<{ id?: string; name?: string }>) ?? []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    for (const entry of entries) {
+      if (entry?.id) map.set(entry.id, entry.name || '');
+    }
+    db.close();
+  } catch {
+    // 读不到就算了，用默认名字
+  }
+  return map;
+}
+
+async function collectLegacyLedgers(): Promise<LegacyLedger[]> {
+  const names = await readLegacyNames();
+  const result: LegacyLedger[] = [];
+
+  for (const key of lsKeys()) {
+    if (!key.startsWith(SNAPSHOT_PREFIX)) continue;
+    const id = key.slice(SNAPSHOT_PREFIX.length);
+    const raw = lsGet(key);
+    if (!raw) continue;
+    try {
+      const data = normalizeAppData(JSON.parse(raw));
+      const empty =
+        data.asset_records.length === 0 &&
+        data.physical_items.length === 0 &&
+        data.recordline.length === 0;
+      if (empty) continue;
+      result.push({
+        id,
+        name: names.get(id) || (id === 'default' ? '我的账本' : '本机数据'),
+        data,
+      });
+    } catch {
+      // 单条快照坏了不影响其它
+    }
+  }
+
+  // 名字去重，避免迁移出两个「我的账本」
+  const seen = new Set<string>();
+  for (const item of result) {
+    let name = item.name;
+    let n = 2;
+    while (seen.has(name)) name = `${item.name} ${n++}`;
+    seen.add(name);
+    item.name = name;
+  }
+
+  // 旧版当前打开的账本排最前，迁移后用户直接落在自己的数据上
+  const activeId = lsGet(ACTIVE_KEY);
+  result.sort((a, b) => {
+    if (a.id === activeId) return -1;
+    if (b.id === activeId) return 1;
+    return 0;
   });
+
+  return result;
 }
 
-async function idbGetLedger(id: string): Promise<ILedgerEntry | null> {
-  const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LEDGER_STORE, 'readonly');
-    const req = tx.objectStore(LEDGER_STORE).get(id);
-    req.onsuccess = () => resolve((req.result as ILedgerEntry) ?? null);
-    req.onerror = () => reject(req.error);
-  });
-}
+/* ============ 存储主体 ============ */
 
-async function idbPutLedger(entry: ILedgerEntry): Promise<void> {
-  const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LEDGER_STORE, 'readwrite');
-    tx.objectStore(LEDGER_STORE).put(entry);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
+export type StoreMode = 'server' | 'local';
 
-async function idbDeleteLedger(id: string): Promise<void> {
-  const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(LEDGER_STORE, 'readwrite');
-    tx.objectStore(LEDGER_STORE).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-function toMeta(entry: ILedgerEntry): ILedgerMeta {
-  const { handle: _handle, ...meta } = entry;
-  return meta;
-}
-
-/* ============ 核心存储类 ============ */
-
-const FILE_TYPES = [{ description: 'JSON 数据文件', accept: { 'application/json': ['.json'] } }];
-
-class LocalFileStore {
-  private fileHandle: FileSystemFileHandleLike | null = null;
+class LedgerStore {
   private data: AppData = createEmptyData();
   private ready = false;
-  private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
-  /** 是否有未保存到文件的改动（用于「保存」按钮提示） */
   private dirty = false;
   private listeners = new Set<() => void>();
-  private activeLedgerId: string | null = null;
-  private activeLedgerMeta: ILedgerMeta | null = null;
+  private activeId: string | null = null;
+  private activeMeta: ILedgerMeta | null = null;
+  private mode: StoreMode = 'local';
+  private updatedAt = 0;
+  private saving = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private syncBusy = false;
+  private initPromise: Promise<StoreMode> | null = null;
+  /** autoLoad 并发保护：登录页和门控组件可能同时触发，避免各建一个账本 */
+  private loadPromise: Promise<boolean> | null = null;
+
+  /* ---------- 模式与状态 ---------- */
+
+  /** 探测后端并确定运行模式；只跑一次 */
+  init(): Promise<StoreMode> {
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        try {
+          await api.ping();
+          this.mode = 'server';
+        } catch {
+          this.mode = 'local';
+        }
+        return this.mode;
+      })();
+    }
+    return this.initPromise;
+  }
+
+  getMode(): StoreMode {
+    return this.mode;
+  }
+
+  isServerMode(): boolean {
+    return this.mode === 'server';
+  }
 
   static isSupported(): boolean {
-    const w = window as WindowWithFS;
-    return typeof window !== 'undefined' && typeof w.showOpenFilePicker === 'function';
+    return typeof window !== 'undefined';
   }
 
   isSupported(): boolean {
-    return LocalFileStore.isSupported();
+    return LedgerStore.isSupported();
   }
 
   isReady(): boolean {
     return this.ready;
   }
 
+  isDirty(): boolean {
+    return this.dirty;
+  }
+
   getFileName(): string {
-    return this.fileHandle?.name ?? '';
+    return this.activeMeta?.fileName ?? '';
   }
 
   getActiveLedger(): ILedgerMeta | null {
-    return this.activeLedgerMeta;
+    return this.activeMeta;
   }
 
   subscribe(listener: () => void): () => void {
@@ -399,307 +470,303 @@ class LocalFileStore {
     this.listeners.forEach((l) => l());
   }
 
-  /* ---------- 账本列表 ---------- */
-
-  async listLedgers(): Promise<ILedgerMeta[]> {
-    const entries = await idbGetAllLedgers();
-    return entries
-      .map(toMeta)
-      .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-  }
-
-  /* ---------- 自动加载（启动时恢复活跃账本） ---------- */
+  /* ---------- 启动加载 ---------- */
 
   async autoLoad(): Promise<boolean> {
-    if (!LocalFileStore.isSupported()) {
-      // 非 Chrome：无法读文件，直接用本地快照（下载保存仍可用）
-      return this.tryRestoreLastSnapshot();
+    if (this.ready) return true;
+    if (!this.loadPromise) {
+      this.loadPromise = this.doAutoLoad().finally(() => {
+        this.loadPromise = null;
+      });
     }
+    return this.loadPromise;
+  }
+
+  private async doAutoLoad(): Promise<boolean> {
+    const mode = await this.init();
+    if (mode === 'local') return this.autoLoadLocal();
+
+    if (!api.getToken()) return false;
+
     try {
-      const activeId = localStorage.getItem(ACTIVE_LEDGER_KEY);
-      if (!activeId) return this.tryRestoreLastSnapshot();
-      const ledger = await idbGetLedger(activeId);
-      if (!ledger) return this.tryRestoreLastSnapshot();
-      if (ledger.handle?.requestPermission) {
-        const permission = await ledger.handle.requestPermission({ mode: 'readwrite' });
-        if (permission !== 'granted') return this.tryRestoreLastSnapshot();
+      let list = await api.list();
+
+      // 把本机浏览器里的旧账本搬上后端（只搬一次；搬完优先打开搬上去的那个）
+      const migrated = await this.migrateLegacy();
+      if (migrated.count > 0) list = await api.list();
+
+      // 仍然没有：建一个空账本直接进，省掉一次「新建账本」点击
+      if (list.length === 0) {
+        const created = await api.create('我的账本');
+        this.applyRemote(created);
+        this.startSync();
+        return true;
       }
-      await this.activateLedger(ledger);
+
+      const savedId = lsGet(ACTIVE_KEY);
+      const target =
+        (migrated.firstId ? list.find((l) => l.id === migrated.firstId) : undefined) ??
+        list.find((l) => l.id === savedId) ??
+        list[0];
+      const full = await api.get(target.id);
+      this.applyRemote(full);
+      this.startSync();
       return true;
-    } catch {
-      return this.tryRestoreLastSnapshot();
+    } catch (err) {
+      if (err instanceof AuthError) return false;
+      // 后端临时挂了：用本地快照撑住，别让页面白屏
+      return this.autoLoadLocal();
     }
   }
 
-  /* ---------- 激活一个账本（加载文件到内存） ---------- */
-
-  private async activateLedger(ledger: ILedgerEntry): Promise<void> {
-    this.fileHandle = ledger.handle;
-    this.activeLedgerId = ledger.id;
-    this.activeLedgerMeta = toMeta(ledger);
-    await this.loadFromFile();
-    // 更新最后打开时间
-    ledger.lastOpenedAt = Date.now();
-    this.activeLedgerMeta.lastOpenedAt = ledger.lastOpenedAt;
-    await idbPutLedger(ledger);
-    localStorage.setItem(ACTIVE_LEDGER_KEY, ledger.id);
-    this.ready = true;
-    this.notify();
+  /** 把旧版存在浏览器里的账本上传到后端；返回迁移条数与首个账本 id */
+  async migrateLegacy(): Promise<{ count: number; firstId: string | null }> {
+    if (lsGet(MIGRATED_KEY) === '1') return { count: 0, firstId: null };
+    const legacy = await collectLegacyLedgers();
+    if (legacy.length === 0) {
+      lsSet(MIGRATED_KEY, '1');
+      return { count: 0, firstId: null };
+    }
+    let count = 0;
+    let firstId: string | null = null;
+    for (const item of legacy) {
+      try {
+        const created = await api.create(item.name, item.data);
+        if (!firstId) {
+          firstId = created.meta.id;
+          // 迁移过来的账本直接设为当前账本，用户打开就是自己原来的数据
+          lsSet(ACTIVE_KEY, created.meta.id);
+        }
+        count += 1;
+      } catch {
+        // 单个失败继续搬其它
+      }
+    }
+    if (count > 0) lsSet(MIGRATED_KEY, '1');
+    return { count, firstId };
   }
 
-  /** 快照兜底：恢复最近使用账本的本地数据（无句柄也能用） */
-  private async tryRestoreLastSnapshot(): Promise<boolean> {
+  /** 本机是否还有没搬上后端的旧数据（给登录后的引导用） */
+  async hasLegacyData(): Promise<boolean> {
+    if (lsGet(MIGRATED_KEY) === '1') return false;
+    const legacy = await collectLegacyLedgers();
+    return legacy.length > 0;
+  }
+
+  private autoLoadLocal(): boolean {
+    const activeId = lsGet(ACTIVE_KEY);
+    const list = this.localList();
+    const target = list.find((l) => l.id === activeId) ?? list[0];
+    if (!target) return false;
+    const raw = lsGet(SNAPSHOT_PREFIX + target.id);
+    if (!raw) return false;
     try {
-      const activeId = localStorage.getItem(ACTIVE_LEDGER_KEY);
-      const entries = await idbGetAllLedgers();
-      const sorted = entries.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-      let target = sorted.find((l) => l.id === activeId) ?? sorted[0];
-      if (!target) {
-        // 连账本记录都没有：尝试默认快照键
-        const raw = localStorage.getItem(SNAPSHOT_KEY_PREFIX + 'default');
-        if (!raw) return false;
-        target = {
-          id: 'default',
-          name: '上次数据',
-          fileName: '',
-          createdAt: Date.now(),
-          lastOpenedAt: Date.now(),
-        };
-        await idbPutLedger(target);
-        localStorage.setItem(ACTIVE_LEDGER_KEY, 'default');
-      }
-      await this.activateLedger(target);
-      return true;
+      this.data = normalizeAppData(JSON.parse(raw));
     } catch {
       return false;
     }
+    this.activeId = target.id;
+    this.activeMeta = target;
+    this.ready = true;
+    this.dirty = false;
+    this.notify();
+    return true;
   }
 
-  /* ---------- 切换账本 ---------- */
+  /* ---------- 应用远端数据 ---------- */
+
+  private applyRemote(full: api.IFullLedger): void {
+    this.data = normalizeAppData(full.data);
+    this.activeId = full.meta.id;
+    this.activeMeta = { ...full.meta, updatedAt: full.updatedAt };
+    this.updatedAt = full.updatedAt;
+    this.ready = true;
+    this.dirty = false;
+    lsSet(ACTIVE_KEY, full.meta.id);
+    this.cacheSnapshot();
+    this.notify();
+  }
+
+  private cacheSnapshot(): void {
+    if (!this.activeId) return;
+    lsSet(SNAPSHOT_PREFIX + this.activeId, JSON.stringify(this.data));
+  }
+
+  /* ---------- 账本列表 ---------- */
+
+  async listLedgers(): Promise<ILedgerMeta[]> {
+    const mode = await this.init();
+    if (mode === 'local') return this.localList();
+    try {
+      return await api.list();
+    } catch {
+      return this.localList();
+    }
+  }
+
+  private localList(): ILedgerMeta[] {
+    try {
+      const raw = lsGet(LOCAL_LIST_KEY);
+      const list = raw ? (JSON.parse(raw) as ILedgerMeta[]) : [];
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveLocalList(list: ILedgerMeta[]): void {
+    lsSet(LOCAL_LIST_KEY, JSON.stringify(list));
+  }
+
+  /* ---------- 切换 / 新建 / 导入 / 重命名 / 删除 ---------- */
 
   async switchLedger(id: string): Promise<void> {
-    const ledger = await idbGetLedger(id);
-    if (!ledger) throw new Error('账本不存在');
-    if (ledger.handle?.requestPermission) {
-      const permission = await ledger.handle.requestPermission({ mode: 'readwrite' });
-      if (permission !== 'granted') throw new Error('文件权限被拒绝');
+    const mode = await this.init();
+    if (mode === 'server') {
+      const full = await api.get(id);
+      this.applyRemote(full);
+      this.startSync();
+      return;
     }
-    await this.activateLedger(ledger);
+    const target = this.localList().find((l) => l.id === id);
+    if (!target) throw new Error('账本不存在');
+    const raw = lsGet(SNAPSHOT_PREFIX + id);
+    this.data = raw ? normalizeAppData(JSON.parse(raw)) : createEmptyData();
+    this.activeId = id;
+    this.activeMeta = target;
+    this.ready = true;
+    this.dirty = false;
+    lsSet(ACTIVE_KEY, id);
+    this.notify();
   }
-
-  /* ---------- 新建账本（创建新 JSON 文件） ---------- */
 
   async createLedger(name?: string): Promise<void> {
-    // 新建账本不再选文件/写文件：数据存本地快照，保存时下载 JSON 副本（避免 crswap）
-    const ledger: ILedgerEntry = {
+    const mode = await this.init();
+    const finalName = name?.trim() || '新账本';
+
+    if (mode === 'server') {
+      const created = await api.create(finalName);
+      this.applyRemote(created);
+      this.startSync();
+      return;
+    }
+
+    const now = Date.now();
+    const meta: ILedgerMeta = {
       id: genId(),
-      name: name?.trim() || '新账本',
+      name: finalName,
       fileName: '',
-      createdAt: Date.now(),
-      lastOpenedAt: Date.now(),
+      createdAt: now,
+      lastOpenedAt: now,
     };
-    this.fileHandle = null;
-    this.activeLedgerId = ledger.id;
-    this.activeLedgerMeta = toMeta(ledger);
+    this.saveLocalList([meta, ...this.localList()]);
     this.data = createEmptyData();
-    this.data.asset_exchange_rate = this.loadSavedRate();
-    await idbPutLedger(ledger);
-    localStorage.setItem(ACTIVE_LEDGER_KEY, ledger.id);
-    this.dirty = false;
+    this.activeId = meta.id;
+    this.activeMeta = meta;
     this.ready = true;
-    this.saveSnapshotNow();
+    this.dirty = false;
+    lsSet(ACTIVE_KEY, meta.id);
+    this.cacheSnapshot();
     this.notify();
   }
 
-  /* ---------- 打开已有账本文件 ---------- */
-
+  /** 打开一个 JSON 账本文件：解析后作为「新账本」写入后端（不覆盖当前账本） */
   async openLedgerFile(): Promise<void> {
-    const w = window as WindowWithFS;
-    if (!w.showOpenFilePicker) throw new Error('浏览器不支持，请使用 Chrome');
-    const [handle] = await w.showOpenFilePicker({ multiple: false, types: FILE_TYPES });
+    const file = await pickJsonFile();
+    const parsed = parseImportJSON(file.text, this.data.asset_exchange_rate.rate);
+    const name = file.name.replace(/\.json$/i, '') || '导入的账本';
 
-    // 检查是否已存在相同文件（通过 name 简单判断，FileSystemHandle 有 isSameEntry 但类型不全）
-    const existing = await idbGetAllLedgers();
-    let ledger = existing.find((l) => l.fileName === handle.name);
-
-    if (!ledger) {
-      ledger = {
-        id: genId(),
-        name: handle.name.replace(/\.json$/i, '') || '导入的账本',
-        fileName: handle.name,
-        handle,
-        createdAt: Date.now(),
-        lastOpenedAt: Date.now(),
-      };
-      await idbPutLedger(ledger);
-    } else {
-      // 更新句柄（可能重新选择了同路径文件）
-      ledger.handle = handle;
-      ledger.lastOpenedAt = Date.now();
-      await idbPutLedger(ledger);
+    const mode = await this.init();
+    if (mode === 'server') {
+      const created = await api.create(name, parsed);
+      this.applyRemote(created);
+      this.startSync();
+      return;
     }
 
-    await this.activateLedger(ledger);
+    const now = Date.now();
+    const meta: ILedgerMeta = { id: genId(), name, fileName: file.name, createdAt: now, lastOpenedAt: now };
+    this.saveLocalList([meta, ...this.localList()]);
+    this.data = parsed;
+    this.activeId = meta.id;
+    this.activeMeta = meta;
+    this.ready = true;
+    this.dirty = false;
+    lsSet(ACTIVE_KEY, meta.id);
+    this.cacheSnapshot();
+    this.notify();
   }
-
-  /* ---------- 重命名账本 ---------- */
 
   async renameLedger(id: string, name: string): Promise<void> {
-    const ledger = await idbGetLedger(id);
-    if (!ledger) throw new Error('账本不存在');
-    ledger.name = name.trim() || ledger.name;
-    await idbPutLedger(ledger);
-    if (this.activeLedgerId === id) {
-      this.activeLedgerMeta = toMeta(ledger);
+    const finalName = name.trim();
+    if (!finalName) throw new Error('账本名称不能为空');
+
+    const mode = await this.init();
+    if (mode === 'server') {
+      await api.rename(id, finalName);
+      if (this.activeId === id && this.activeMeta) {
+        this.activeMeta = { ...this.activeMeta, name: finalName };
+      }
+      this.notify();
+      return;
+    }
+
+    const list = this.localList().map((l) => (l.id === id ? { ...l, name: finalName } : l));
+    this.saveLocalList(list);
+    if (this.activeId === id && this.activeMeta) {
+      this.activeMeta = { ...this.activeMeta, name: finalName };
     }
     this.notify();
   }
 
-  /* ---------- 删除账本 ---------- */
-
   async deleteLedger(id: string): Promise<void> {
-    await idbDeleteLedger(id);
-    if (this.activeLedgerId === id) {
-      // 切换到另一个账本，或重置为未就绪
-      const remaining = await idbGetAllLedgers();
-      if (remaining.length > 0) {
-        const next = remaining.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
-        if (next.handle?.requestPermission) {
-          try {
-            const permission = await next.handle.requestPermission({ mode: 'readwrite' });
-            if (permission === 'granted') {
-              await this.activateLedger(next);
-              return;
-            }
-          } catch {
-            // 权限失败，继续走重置逻辑
-          }
-        } else {
-          await this.activateLedger(next);
-          return;
-        }
+    const mode = await this.init();
+
+    if (mode === 'server') {
+      await api.remove(id);
+      lsRemove(SNAPSHOT_PREFIX + id);
+      if (this.activeId !== id) {
+        this.notify();
+        return;
       }
-      // 没有其他账本，重置
-      this.fileHandle = null;
-      this.data = createEmptyData();
-      this.activeLedgerId = null;
-      this.activeLedgerMeta = null;
-      this.ready = false;
-      localStorage.removeItem(ACTIVE_LEDGER_KEY);
+      const list = await api.list();
+      if (list.length > 0) {
+        const full = await api.get(list[0].id);
+        this.applyRemote(full);
+        this.startSync();
+        return;
+      }
+      this.resetToEmpty();
+      return;
+    }
+
+    this.saveLocalList(this.localList().filter((l) => l.id !== id));
+    lsRemove(SNAPSHOT_PREFIX + id);
+    if (this.activeId === id) {
+      const next = this.localList()[0];
+      if (next) {
+        await this.switchLedger(next.id);
+      } else {
+        this.resetToEmpty();
+      }
+    } else {
       this.notify();
     }
   }
 
-  /* ---------- 文件读写 ---------- */
-
-  private async loadFromFile(): Promise<void> {
-    if (!this.fileHandle) {
-      // 无句柄的账本（新建/快照恢复）：直接从本地快照读取
-      if (!this.restoreSnapshot()) this.data = createEmptyData();
-      this.data.asset_exchange_rate = this.loadSavedRate();
-      return;
-    }
-    try {
-      const file = await this.fileHandle.getFile();
-      const text = await file.text();
-      if (!text.trim()) {
-        if (!this.restoreSnapshot()) this.data = createEmptyData();
-      } else {
-        // 用账本已保存的汇率解析，避免 USD 记录折算出与当前汇率不一致的人民币金额
-        this.data = parseImportJSON(text, this.loadSavedRate().rate);
-      }
-      // 汇率不写入 JSON 文件，按账本存在 localStorage
-      this.data.asset_exchange_rate = this.loadSavedRate();
-    } catch {
-      if (!this.restoreSnapshot()) this.data = createEmptyData();
-      this.data.asset_exchange_rate = this.loadSavedRate();
-    }
+  private resetToEmpty(): void {
+    this.data = createEmptyData();
+    this.activeId = null;
+    this.activeMeta = null;
+    this.updatedAt = 0;
+    this.ready = false;
+    this.dirty = false;
+    lsRemove(ACTIVE_KEY);
+    this.stopSync();
+    this.notify();
   }
 
-  private loadSavedRate(): IExchangeRate {
-    try {
-      const raw = localStorage.getItem(RATE_KEY_PREFIX + (this.activeLedgerId || 'default'));
-      if (raw) {
-        const parsed = JSON.parse(raw) as IExchangeRate;
-        if (typeof parsed.rate === 'number') return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return { ...DEFAULT_RATE, updatedAt: Date.now() };
-  }
-
-  private saveRate(rate: IExchangeRate): void {
-    try {
-      localStorage.setItem(RATE_KEY_PREFIX + (this.activeLedgerId || 'default'), JSON.stringify(rate));
-    } catch {
-      // ignore
-    }
-  }
-
-  /* ---------- 本地快照兜底（不再原地写文件，彻底避免 crswap） ---------- */
-
-  private snapshotKey(): string {
-    return SNAPSHOT_KEY_PREFIX + (this.activeLedgerId || 'default');
-  }
-
-  private saveSnapshotNow(): void {
-    try {
-      localStorage.setItem(this.snapshotKey(), JSON.stringify(this.data));
-    } catch {
-      // localStorage 满/隐私模式等异常忽略
-    }
-  }
-
-  private scheduleSnapshot(): void {
-    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
-    this.snapshotTimer = setTimeout(() => this.persist(), 300);
-  }
-
-  /**
-   * 持久化：
-   * 1. 先写本地快照（localStorage）作为兜底，刷新不丢数据
-   * 2. 若当前账本有可写的文件句柄，将数据自动写回原 JSON 文件（新增/修改/删除后即保存）
-   *    写回使用导出格式，与用户手动下载的文件结构一致
-   */
-  private async persist(): Promise<void> {
-    this.saveSnapshotNow();
-    if (!this.fileHandle || typeof this.fileHandle.createWritable !== 'function') {
-      return;
-    }
-    try {
-      const writable = await this.fileHandle.createWritable();
-      await writable.write(JSON.stringify(toExportFormat(this.data), null, 2));
-      await writable.close();
-      this.dirty = false;
-    } catch (err) {
-      // 写回文件失败（权限不足/句柄失效等）时保留本地快照，不中断使用
-      console.warn('自动保存到 JSON 文件失败，已保留本地快照', err);
-    }
-  }
-
-  /** 从当前账本的本地快照恢复数据；成功返回 true */
-  private restoreSnapshot(): boolean {
-    try {
-      const raw = localStorage.getItem(this.snapshotKey());
-      if (!raw) return false;
-      const parsed = JSON.parse(raw) as AppData;
-      if (!parsed || typeof parsed !== 'object') return false;
-      this.data = { ...createEmptyData(), ...parsed };
-      this.data = ensureRecordLine(this.data);
-      this.data.asset_exchange_rate = this.loadSavedRate();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** 是否有未保存到文件的改动 */
-  isDirty(): boolean {
-    return this.dirty;
-  }
-
-  /* ---------- 数据读写 ---------- */
+  /* ---------- 读写数据 ---------- */
 
   get<T>(key: DataKey): T {
     return this.data[key] as unknown as T;
@@ -707,38 +774,133 @@ class LocalFileStore {
 
   set(key: DataKey, value: unknown): void {
     (this.data as unknown as Record<string, unknown>)[key] = value;
-    // 汇率不写入 JSON 文件，单独存 localStorage
-    if (key === 'asset_exchange_rate') {
-      this.saveRate(value as IExchangeRate);
-    }
     this.dirty = true;
     this.notify();
-    if (this.ready) {
-      this.scheduleSnapshot();
+    if (this.ready) this.scheduleSave();
+  }
+
+  /** 防抖落盘 */
+  private scheduleSave(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.flush();
+    }, 400);
+  }
+
+  /** 立即写盘（切换/关闭页面前调用） */
+  async flush(): Promise<void> {
+    if (!this.ready || !this.activeId) return;
+
+    // 本地快照永远先写，后端挂了也不丢
+    this.cacheSnapshot();
+
+    if (this.mode !== 'server') {
+      this.dirty = false;
+      this.notify();
+      return;
+    }
+
+    if (this.saving) {
+      this.scheduleSave();
+      return;
+    }
+
+    this.saving = true;
+    try {
+      const res = await api.save(this.activeId, this.data);
+      this.updatedAt = res.updatedAt;
+      this.dirty = false;
+      this.notify();
+    } catch (err) {
+      this.dirty = true;
+      this.notify();
+      if (!(err instanceof AuthError)) {
+        // 网络抖动：5 秒后重试，避免改动卡在内存里
+        setTimeout(() => void this.flush(), 5000);
+      }
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  /* ---------- 跨设备同步（轮询版本号） ---------- */
+
+  private startSync(): void {
+    if (this.syncTimer || this.mode !== 'server') return;
+    this.syncTimer = setInterval(() => void this.pullIfChanged(), 5000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+  }
+
+  private stopSync(): void {
+    if (this.syncTimer) clearInterval(this.syncTimer);
+    this.syncTimer = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+  }
+
+  private onVisibilityChange = (): void => {
+    if (!document.hidden) void this.pullIfChanged();
+  };
+
+  private async pullIfChanged(): Promise<void> {
+    if (this.mode !== 'server' || !this.activeId || this.syncBusy) return;
+    // 本机有没保存的改动时先让本机写，避免把用户正在编辑的内容冲掉
+    if (this.dirty || this.saving) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+
+    this.syncBusy = true;
+    try {
+      const v = await api.version(this.activeId);
+      if (v.updatedAt > this.updatedAt) {
+        const full = await api.get(this.activeId);
+        if (full.updatedAt > this.updatedAt && !this.dirty) {
+          this.applyRemote(full);
+        }
+      }
+    } catch {
+      // 轮询失败静默忽略，下一轮再说
+    } finally {
+      this.syncBusy = false;
     }
   }
 
   /* ---------- 导入 / 导出 ---------- */
 
   importFromJSONText(text: string): void {
-    const imported = parseImportJSON(text, this.data.asset_exchange_rate.rate);
-    this.data = imported;
+    this.data = parseImportJSON(text, this.data.asset_exchange_rate.rate);
     this.dirty = true;
     this.notify();
-    if (this.ready) {
-      this.scheduleSnapshot();
-    }
+    if (this.ready) this.scheduleSave();
   }
 
-  /** 保存：下载 JSON 副本（走下载管理器，不产生 crswap）。返回文件名 */
+  /** 保存：下载 JSON 副本。返回文件名 */
   exportToDownload(): string {
-    const exported = toExportFormat(this.data);
+    const exported = {
+      physical_items: this.data.physical_items.map((p) => ({
+        name: p.name,
+        price: p.price,
+        purchaseDate: p.purchaseDate,
+        ...(p.icon ? { icon: p.icon } : {}),
+      })),
+      records: this.data.asset_records.map((r) => ({
+        name: r.name,
+        category: r.category,
+        amount: r.amount,
+        ...(r.currency === 'USD' ? { currency: 'USD' as const } : {}),
+        date: r.date,
+      })),
+      recordline: this.data.recordline,
+    };
     const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const d = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-    const fileName = `${this.activeLedgerMeta?.name || 'asset-data'}-${stamp}.json`;
+    const fileName = `${this.activeMeta?.name || 'asset-data'}-${stamp}.json`;
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
@@ -746,8 +908,7 @@ class LocalFileStore {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    this.dirty = false;
-    this.notify();
+    void this.flush();
     return fileName;
   }
 
@@ -755,8 +916,31 @@ class LocalFileStore {
     this.data = createEmptyData();
     this.dirty = true;
     this.notify();
-    if (this.ready) this.scheduleSnapshot();
+    if (this.ready) this.scheduleSave();
+  }
+
+  /** 注销：清 token、停同步、清状态 */
+  async signOut(): Promise<void> {
+    await api.logout();
+    this.stopSync();
+    this.ready = false;
+    this.activeId = null;
+    this.activeMeta = null;
+    this.data = createEmptyData();
+    this.updatedAt = 0;
+    this.dirty = false;
+    lsRemove(ACTIVE_KEY);
+    this.notify();
   }
 }
 
-export const localFileStore = new LocalFileStore();
+export const localFileStore = new LedgerStore();
+
+/** 探测后端，返回运行模式（登录页挂载时先调它） */
+export function initStore(): Promise<StoreMode> {
+  return localFileStore.init();
+}
+
+export function getStoreMode(): StoreMode {
+  return localFileStore.getMode();
+}

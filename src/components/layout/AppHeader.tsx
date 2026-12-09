@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Download } from 'lucide-react';
+import { Download, Lock } from 'lucide-react';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
@@ -27,6 +27,21 @@ export default function AppHeader() {
   const handleExport = () => {
     const fileName = localFileStore.exportToDownload();
     toast.success(`已保存为 JSON 文件：${fileName}`);
+  };
+
+  /* ---------- 锁定：注销 token 并回到口令页 ---------- */
+  const handleLock = async () => {
+    await localFileStore.signOut();
+    if (localFileStore.isServerMode()) {
+      window.location.reload();
+    } else {
+      try {
+        localStorage.removeItem('__app_local_auth_ok');
+      } catch {
+        /* ignore */
+      }
+      window.location.reload();
+    }
   };
 
   // 汇率更新时间只在 hover 的 title 里给出，不在界面上占一行小字
@@ -64,6 +79,15 @@ export default function AppHeader() {
             title={dirty ? '有未保存改动，点击保存（下载 JSON 副本）' : '保存（下载 JSON 副本）'}
           >
             <Download className="size-4" strokeWidth={1.8} />
+          </button>
+
+          <button
+            onClick={handleLock}
+            className="flex size-8 items-center justify-center rounded-full text-black/40 transition-colors hover:bg-black/[0.05] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]/40"
+            aria-label="锁定"
+            title="锁定（下次需重新输入口令）"
+          >
+            <Lock className="size-4" strokeWidth={1.8} />
           </button>
         </div>
       </div>

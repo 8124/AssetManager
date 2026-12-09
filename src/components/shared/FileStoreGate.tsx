@@ -1,5 +1,5 @@
 import { useState, useEffect, type ReactNode } from 'react';
-import { FolderOpen, FilePlus, HardDrive, Loader2, BookOpen, Check } from 'lucide-react';
+import { FolderOpen, FilePlus, HardDrive, Loader2, BookOpen, Check, CloudUpload } from 'lucide-react';
 import { toast } from 'sonner';
 import { localFileStore, type ILedgerMeta } from '@/store/localFileStore';
 
@@ -8,10 +8,11 @@ interface FileStoreGateProps {
 }
 
 /**
- * 文件存储门控组件
+ * 账本门控组件
  *
- * 读取 JSON 账本后即可使用；数据改动保存在浏览器本地（localStorage 快照），
- * 点右上角「保存」下载 JSON 副本，不再原地写文件。
+ * 有后端时：打开页面自动加载上次用的账本（数据在 Mac 的 data/ledgers.json 里）。
+ * 没有后端时：退回浏览器本地快照，行为与旧版一致。
+ * 只有在「一个账本都没有」时才会显示这个引导页。
  */
 export default function FileStoreGate({ children }: FileStoreGateProps) {
   const [ready, setReady] = useState(localFileStore.isReady());
@@ -19,6 +20,8 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
   const [error, setError] = useState<string | null>(null);
   const [ledgers, setLedgers] = useState<ILedgerMeta[]>([]);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [legacyAvailable, setLegacyAvailable] = useState(false);
+  const [migrating, setMigrating] = useState(false);
 
   useEffect(() => {
     return localFileStore.subscribe(() => {
@@ -26,24 +29,26 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
     });
   }, []);
 
-  // 挂载时自动加载（从 IndexedDB 恢复活跃账本）
+  // 挂载时自动加载
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const ok = await localFileStore.autoLoad();
-      if (!cancelled) {
-        setAutoLoading(false);
-        if (ok) {
-          setReady(true);
-        } else {
-          // 自动加载失败，拉取账本列表供用户选择
-          try {
-            const list = await localFileStore.listLedgers();
-            setLedgers(list);
-          } catch {
-            setLedgers([]);
-          }
-        }
+      if (cancelled) return;
+      setAutoLoading(false);
+      if (ok) {
+        setReady(true);
+        return;
+      }
+      try {
+        setLedgers(await localFileStore.listLedgers());
+      } catch {
+        setLedgers([]);
+      }
+      try {
+        setLegacyAvailable(await localFileStore.hasLegacyData());
+      } catch {
+        setLegacyAvailable(false);
       }
     })();
     return () => {
@@ -64,6 +69,27 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
     }
   };
 
+  /* 把浏览器里的旧账本上传到后端 */
+  const handleMigrate = async () => {
+    setMigrating(true);
+    try {
+      const { count } = await localFileStore.migrateLegacy();
+      if (count > 0) {
+        toast.success(`已把 ${count} 个本机账本同步到服务器`);
+        const ok = await localFileStore.autoLoad();
+        if (ok) setReady(true);
+        else setLedgers(await localFileStore.listLedgers());
+      } else {
+        toast.error('没有找到可迁移的本机数据');
+      }
+      setLegacyAvailable(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '迁移失败');
+    } finally {
+      setMigrating(false);
+    }
+  };
+
   if (ready) {
     return <>{children}</>;
   }
@@ -73,11 +99,13 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
       <div className="app-canvas min-h-screen flex items-center justify-center">
         <div className="relative z-[1] flex flex-col items-center gap-3">
           <Loader2 className="size-8 text-[#007AFF] animate-spin" />
-          <p className="text-sm text-muted-foreground">正在加载本地数据…</p>
+          <p className="text-sm text-muted-foreground">正在加载账本…</p>
         </div>
       </div>
     );
   }
+
+  const serverMode = localFileStore.isServerMode();
 
   return (
     <div className="app-canvas min-h-screen flex items-center justify-center px-4 py-8">
@@ -90,7 +118,9 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
 
         <h1 className="text-2xl font-bold text-center text-foreground mb-2">资产管家</h1>
         <p className="text-sm text-center text-muted-foreground mb-8">
-          打开一个 JSON 账本即可开始；改动保存在浏览器本地，点右上角「保存」下载 JSON 副本
+          {serverMode
+            ? '账本存在本机，同局域网的电脑和手机共用同一份数据'
+            : '离线模式：数据存在当前浏览器，点右上角「保存」可下载 JSON 副本'}
         </p>
 
         {/* 已有账本列表 */}
@@ -119,7 +149,7 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
                       {ledger.name}
                     </p>
                     <p className="text-[11px] text-muted-foreground truncate">
-                      {ledger.fileName}
+                      {ledger.fileName || (serverMode ? '本机服务器账本' : '浏览器本地账本')}
                     </p>
                   </div>
                   <Check className="size-4 text-muted-foreground/40 shrink-0" />
@@ -130,7 +160,6 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
         )}
 
         <div className="bg-white rounded-2xl shadow-sm p-6 space-y-4">
-          {/* 新建账本 —— 直接创建空账本（不选文件），数据存本地快照 */}
           <button
             onClick={() => {
               localFileStore
@@ -157,59 +186,54 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
             <div className="flex-1 h-px bg-border" />
           </div>
 
-          {/* 打开已有账本文件 —— onClick 中直接调用，picker 是方法内第一行 */}
           <button
             onClick={() => {
               localFileStore
                 .openLedgerFile()
                 .then(() => {
-                  toast.success('账本已加载');
+                  toast.success('账本已导入');
                   setReady(true);
                 })
                 .catch((err: { name?: string; message?: string }) => {
                   if (err?.name !== 'AbortError') {
-                    setError(err?.message || '打开账本失败');
+                    setError(err?.message || '导入账本失败');
                   }
                 });
             }}
             className="w-full flex items-center justify-center gap-2 border border-border bg-white hover:bg-accent text-foreground rounded-lg min-h-10 px-4 text-sm font-medium transition-colors"
           >
             <FolderOpen className="size-4" />
-            打开已有账本文件
+            导入 JSON 账本文件
           </button>
         </div>
 
-        {/* JSON 格式说明 */}
-        <div className="mt-6 p-4 bg-white rounded-2xl shadow-sm">
-          <p className="text-xs font-medium text-foreground mb-2">账本文件格式（自动生成，无需手写）：</p>
-          <pre className="text-[12px] text-muted-foreground bg-black/[0.04] rounded-lg p-3 overflow-x-auto leading-relaxed">
-{`{
-  "physical_items": [
-    {
-      "name": "MacAir M3",
-      "price": 5858,
-      "purchaseDate": "2025-05-30"
-    }
-  ],
-  "records": [
-    {
-      "name": "活钱",
-      "category": "现金",
-      "amount": 11572,
-      "date": "2026-08-22"
-    }
-  ]
-}`}
-          </pre>
-          <p className="text-[10px] text-muted-foreground mt-2">
-            id、折算金额、创建时间、汇率等非必要信息自动生成，无需写入
-          </p>
-        </div>
+        {/* 旧数据迁移：浏览器里还留着以前的账本时给个入口 */}
+        {legacyAvailable && (
+          <div className="mt-4 bg-white rounded-2xl shadow-sm p-4">
+            <p className="text-xs text-muted-foreground mb-3 px-1">
+              检测到本机浏览器里还有旧账本，可以搬到服务器上（搬一次即可）
+            </p>
+            <button
+              onClick={handleMigrate}
+              disabled={migrating}
+              className="w-full flex items-center justify-center gap-2 border border-[#007AFF]/25 bg-[#007AFF]/[0.06] hover:bg-[#007AFF]/[0.1] text-[#007AFF] rounded-lg min-h-10 px-4 text-sm font-medium transition-colors disabled:opacity-60"
+            >
+              {migrating ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <CloudUpload className="size-4" />
+              )}
+              {migrating ? '正在同步…' : '把本机旧数据同步到服务器'}
+            </button>
+          </div>
+        )}
 
         {error && <p className="mt-4 text-sm text-center text-[#FF3B30]">{error}</p>}
 
         <p className="mt-8 text-xs text-center text-muted-foreground">
-          数据会在本地自动留存，刷新不丢失；随时点右上角「保存」下载 JSON 副本（不再原地改文件，不会产生 crswap）
+          {serverMode
+            ? '改动会实时写入本机 data/ledgers.json，手机和电脑看到的是同一份'
+            : '数据会在本地自动留存，刷新不丢失；点右上角「保存」下载 JSON 副本'}
         </p>
       </div>
     </div>

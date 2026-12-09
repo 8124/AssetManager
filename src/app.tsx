@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import { AppLayout } from '@/components/layout/AppLayout';
+import LoginGate from '@/components/shared/LoginGate';
 import FileStoreGate from '@/components/shared/FileStoreGate';
 import { Toaster } from '@/components/ui/sonner';
 import AssetsPage from '@/features/assets/AssetsPage';
@@ -16,16 +17,18 @@ export default function App() {
 
   return (
     <>
-      <FileStoreGate>
-        <Routes>
-          <Route element={<AppLayout />}>
-            <Route index element={<AssetsPage />} />
-            <Route path="physical" element={<PhysicalPage />} />
-            <Route path="travel" element={<TravelPage />} />
-          </Route>
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
-      </FileStoreGate>
+      <LoginGate>
+        <FileStoreGate>
+          <Routes>
+            <Route element={<AppLayout />}>
+              <Route index element={<AssetsPage />} />
+              <Route path="physical" element={<PhysicalPage />} />
+              <Route path="travel" element={<TravelPage />} />
+            </Route>
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </FileStoreGate>
+      </LoginGate>
       <Toaster />
     </>
   );

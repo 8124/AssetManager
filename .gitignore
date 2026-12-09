@@ -68,3 +68,5 @@ pnpm-lock.yaml
 .workbuddy/ 
 
 account/
+# 账本后端数据（本机私有，不进版本库）
+data/
