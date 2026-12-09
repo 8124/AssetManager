@@ -113,7 +113,7 @@ export default function PhysicalPage() {
   };
 
   return (
-    <div className="bg-[#F2F2F7]">
+    <div className="relative">
       <AppHeader />
 
       <main className="max-w-6xl mx-auto px-4 md:px-6 py-5 md:py-6 pb-24">

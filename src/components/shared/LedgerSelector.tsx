@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
-  BookOpen,
   ChevronDown,
   Plus,
   FolderOpen,
@@ -173,12 +172,11 @@ export default function LedgerSelector() {
       <DropdownMenu open={open} onOpenChange={handleOpenChange}>
         <DropdownMenuTrigger asChild>
           <button
-            className="flex items-center gap-1.5 h-9 px-3 rounded-lg bg-white/60 hover:bg-white border border-border/40 text-sm font-medium text-foreground transition-colors max-w-[180px]"
+            className="flex h-8 max-w-[180px] items-center gap-1 rounded-lg px-1.5 text-[13px] font-medium text-foreground transition-colors hover:bg-black/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]/40"
             title={displayName}
           >
-            <BookOpen className="size-4 text-[#007AFF] shrink-0" />
             <span className="truncate">{displayName}</span>
-            <ChevronDown className="size-3.5 text-muted-foreground shrink-0" />
+            <ChevronDown className="size-3.5 shrink-0 text-black/30" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-64">

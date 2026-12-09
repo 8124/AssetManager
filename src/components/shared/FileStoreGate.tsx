@@ -70,8 +70,8 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
 
   if (autoLoading) {
     return (
-      <div className="min-h-screen bg-[#F2F2F7] flex items-center justify-center">
-        <div className="flex flex-col items-center gap-3">
+      <div className="app-canvas min-h-screen flex items-center justify-center">
+        <div className="relative z-[1] flex flex-col items-center gap-3">
           <Loader2 className="size-8 text-[#007AFF] animate-spin" />
           <p className="text-sm text-muted-foreground">正在加载本地数据…</p>
         </div>
@@ -80,8 +80,8 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
   }
 
   return (
-    <div className="min-h-screen bg-[#F2F2F7] flex items-center justify-center px-4 py-8">
-      <div className="w-full max-w-md">
+    <div className="app-canvas min-h-screen flex items-center justify-center px-4 py-8">
+      <div className="relative z-[1] w-full max-w-md">
         <div className="flex justify-center mb-6">
           <div className="size-20 rounded-2xl bg-white shadow-sm flex items-center justify-center">
             <HardDrive className="size-10 text-[#007AFF]" />
@@ -182,7 +182,7 @@ export default function FileStoreGate({ children }: FileStoreGateProps) {
         {/* JSON 格式说明 */}
         <div className="mt-6 p-4 bg-white rounded-2xl shadow-sm">
           <p className="text-xs font-medium text-foreground mb-2">账本文件格式（自动生成，无需手写）：</p>
-          <pre className="text-[11px] text-muted-foreground bg-[#F2F2F7] rounded-lg p-3 overflow-x-auto leading-relaxed">
+          <pre className="text-[12px] text-muted-foreground bg-black/[0.04] rounded-lg p-3 overflow-x-auto leading-relaxed">
 {`{
   "physical_items": [
     {

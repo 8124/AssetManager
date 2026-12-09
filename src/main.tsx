@@ -6,8 +6,8 @@ import './styles/index.css';
 
 function ErrorFallback({ error, resetErrorBoundary }: { error: Error; resetErrorBoundary: () => void }) {
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[#F2F2F7] p-4">
-      <div className="bg-white rounded-2xl shadow-sm p-6 max-w-md w-full">
+    <div className="app-canvas min-h-screen flex items-center justify-center p-4">
+      <div className="relative z-[1] bg-white rounded-2xl shadow-sm p-6 max-w-md w-full">
         <h2 className="text-lg font-semibold text-foreground mb-2">出错了</h2>
         <p className="text-sm text-muted-foreground mb-4">{error.message}</p>
         <button

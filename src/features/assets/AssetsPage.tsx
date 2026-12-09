@@ -6,8 +6,10 @@ import AssetFormDialog, { type IAssetFormData } from './components/AssetFormDial
 import RecordsDialog from './components/RecordsDialog';
 import {
   buildCategoryOptions,
+  computePrevMonthChange,
   computeYearAvgFromRecordLine,
   computeYearChangeFromRecordLine,
+  computeYearChangePctFromRecordLine,
   deriveCategories,
   type IAssetRecord,
 } from '@/domain/asset';
@@ -35,10 +37,18 @@ export default function AssetsPage() {
     () => computeYearChangeFromRecordLine(recordLine),
     [recordLine],
   );
+  // 今年变化百分比：与上面的金额同一组首尾快照计算
+  const yearChangePct = useMemo(
+    () => computeYearChangePctFromRecordLine(recordLine),
+    [recordLine],
+  );
 
   const [formOpen, setFormOpen] = useState(false);
   const [recordsOpen, setRecordsOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<IAssetRecord | null>(null);
+
+  // 较上月：最新一笔快照 vs 上个月最后一条记录（不是「较上一笔」）
+  const momChange = useMemo(() => computePrevMonthChange(recordLine), [recordLine]);
 
   // 概览数据
   const { totalCNY, latestDate, prevDate, growthPct, growthAmount } = useMemo(() => {
@@ -52,28 +62,14 @@ export default function AssetsPage() {
         ? records.reduce((l, r) => (r.date > l ? r.date : l), records[0].date)
         : '';
 
-    // 增长率：当前日期（最近一次快照）的总资产 相对 上一个有记录的日期的总资产
-    let growth = 0;
-    let growthAmount: number | null = null;
-    let prevDate: string | null = null;
-    if (sortedLine.length >= 2) {
-      const last = sortedLine[sortedLine.length - 1];
-      const prev = sortedLine[sortedLine.length - 2];
-      prevDate = prev.date;
-      growthAmount = +(last.tolamount - prev.tolamount).toFixed(2);
-      if (prev.tolamount > 0) {
-        growth = ((last.tolamount - prev.tolamount) / prev.tolamount) * 100;
-      }
-    }
-
     return {
       totalCNY: total,
       latestDate: latest,
-      prevDate,
-      growthPct: growth,
-      growthAmount,
+      prevDate: momChange?.baseDate ?? null,
+      growthPct: momChange?.pct ?? 0,
+      growthAmount: momChange?.amount ?? null,
     };
-  }, [records, recordLine]);
+  }, [records, recordLine, momChange]);
 
   const handleAddClick = () => {
     setEditingRecord(null);
@@ -105,7 +101,7 @@ export default function AssetsPage() {
   );
 
   return (
-    <div className="bg-[#F2F2F7]">
+    <div className="relative">
       <AppHeader />
 
       <main className="py-5 md:py-6">
@@ -118,6 +114,7 @@ export default function AssetsPage() {
           growthAmount={growthAmount}
           yearAvg={yearAvg}
           yearChange={yearChange}
+          yearChangePct={yearChangePct}
           recordLine={recordLine}
           onAddClick={handleAddClick}
           onRecordsClick={() => setRecordsOpen(true)}

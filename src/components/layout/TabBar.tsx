@@ -9,7 +9,7 @@ const TABS = [
 
 export function TabBar() {
   return (
-    <nav className="fixed bottom-0 left-0 right-0 z-50 border-t border-border/40 bg-white/80 backdrop-blur-xl">
+    <nav className="fixed bottom-0 left-0 right-0 z-50 border-t border-black/[0.06] bg-[#FCFCFA]/95 backdrop-blur-xl">
       <div className="max-w-6xl mx-auto px-4">
         <div className="flex items-center justify-around h-14 pb-[env(safe-area-inset-bottom)]">
           {TABS.map((item) => {
@@ -23,7 +23,7 @@ export function TabBar() {
                   `flex flex-col items-center justify-center gap-0.5 flex-1 max-w-[120px] h-full transition-colors ${
                     isActive
                       ? 'text-[#007AFF]'
-                      : 'text-[#8E8E93] hover:text-foreground/70'
+                      : 'text-black/40 hover:text-foreground/70'
                   }`
                 }
               >

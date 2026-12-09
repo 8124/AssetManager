@@ -1,0 +1,66 @@
+/*
+ * 页面画布
+ * 暖灰底 + 几团极淡的光晕（蓝 / 琥珀 / 青 / 紫），再叠一层几乎看不见的纸纹。
+ * 目的：让纯白卡片浮在一个有体积感的背景上，而不是贴在死白平面上。
+ *
+ * 用 fixed 定位的伪元素铺底（而不是 background-attachment: fixed），
+ * 这样移动端 Safari 和截图工具下的表现都一致；内容层统一 +1 层盖在上面。
+ */
+.app-canvas {
+  position: relative;
+  background-color: #f5f4f0;
+}
+
+/* 光晕层 */
+.app-canvas::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    /* 顶部中央的冷光，衬托主卡 */
+    radial-gradient(
+      1200px 560px at 50% -140px,
+      rgba(0, 122, 255, 0.14),
+      rgba(0, 122, 255, 0) 60%
+    ),
+    /* 左上暖光 */
+    radial-gradient(
+      900px 560px at 2% 0%,
+      rgba(255, 159, 10, 0.11),
+      rgba(255, 159, 10, 0) 58%
+    ),
+    /* 右上青光 */
+    radial-gradient(
+      820px 500px at 96% 8%,
+      rgba(90, 200, 250, 0.13),
+      rgba(90, 200, 250, 0) 60%
+    ),
+    /* 右中淡紫 */
+    radial-gradient(
+      760px 520px at 100% 52%,
+      rgba(175, 82, 222, 0.06),
+      rgba(175, 82, 222, 0) 62%
+    ),
+    /* 左下淡淡的青绿，避免页面下半截发灰 */
+    radial-gradient(
+      900px 620px at 6% 100%,
+      rgba(48, 176, 199, 0.09),
+      rgba(48, 176, 199, 0) 64%
+    );
+}
+
+/* 极细纸纹：只在浅色底上看得见一点点颗粒，不干扰文字 */
+.app-canvas::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.55;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E");
+}
+
+/* 注意：不要给 .app-canvas 的子元素统一加 position，否则会覆盖 TabBar / 弹窗的 fixed。
+   内容层各自用 relative + z-[1] 盖在光晕之上即可。 */

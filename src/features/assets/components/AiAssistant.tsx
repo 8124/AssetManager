@@ -31,6 +31,7 @@ import {
 import { buildLedgerDigest, type LedgerDigest, type LedgerStats } from '@/features/ai/ledgerDigest';
 import { buildTravelDigest, type TravelDigest, type TravelStats } from '@/features/ai/travelDigest';
 import { loadTripsForAi } from '@/features/travel/loadTrips';
+import { hideAllChartTips } from '@/lib/chartTip';
 import { buildSystemPrompt, QUICK_QUESTIONS, WELCOME_MESSAGE } from '@/features/ai/prompt';
 
 interface ChatMessage {
@@ -204,6 +205,12 @@ export default function AiAssistant() {
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [model]);
+
+  // 打开弹窗时收起图表里残留的 tooltip（ECharts 的 tooltip 层级很高，
+  // 手动 showTip 出来的不会自己消失，会浮在弹窗上层）
+  useEffect(() => {
+    if (open) hideAllChartTips();
+  }, [open]);
 
   // 滚动跟随
   const handleScroll = useCallback(() => {

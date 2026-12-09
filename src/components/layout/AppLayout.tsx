@@ -8,8 +8,8 @@ import AiAssistant from '@/features/assets/components/AiAssistant';
  */
 export function AppLayout() {
   return (
-    <div className="min-h-screen bg-[#F2F2F7]">
-      <div className="pb-14">
+    <div className="app-canvas min-h-screen">
+      <div className="relative z-[1] pb-14">
         <Outlet />
       </div>
       <TabBar />

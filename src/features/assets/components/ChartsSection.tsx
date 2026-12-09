@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, PieChart, Scale } from 'lucide-react';
 import ReactECharts from 'echarts-for-react';
 import type { EChartsOption, PieSeriesOption, BarSeriesOption } from 'echarts';
 import type { CallbackDataParams } from 'echarts/types/dist/shared';
@@ -6,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatAssetLabel, formatCurrencyCNY, type IAssetRecord } from '@/domain/asset';
 import type { IRecordLineEntry } from '@/domain/asset';
 import { adjustSaturation, buildCategoryColorMap } from '@/lib/charts';
+import { registerChartTip } from '@/lib/chartTip';
 import { useRecordLine } from '../hooks';
 
 type BarView = 'week' | 'year' | 'all';
@@ -79,6 +81,29 @@ function processRecordLineData(
   return { dates, categories, seriesData, totals, simplified };
 }
 
+/** 图表卡片的统一空状态：一个淡淡的图标 + 两句提示，避免大片空白 */
+function EmptyChart({
+  icon: Icon,
+  title,
+  hint,
+  heightClass = 'h-[240px]',
+}: {
+  icon: typeof PieChart;
+  title: string;
+  hint: string;
+  heightClass?: string;
+}) {
+  return (
+    <div className={`flex ${heightClass} flex-col items-center justify-center gap-1.5 text-center`}>
+      <div className="mb-1 flex size-9 items-center justify-center rounded-full bg-black/[0.04]">
+        <Icon className="size-4 text-black/25" strokeWidth={1.8} />
+      </div>
+      <p className="text-[13px] font-medium text-black/50">{title}</p>
+      <p className="text-[12px] text-black/35">{hint}</p>
+    </div>
+  );
+}
+
 interface ChartsSectionProps {
   records: IAssetRecord[];
 }
@@ -90,24 +115,46 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
   );
 
   const recordLine = useRecordLine();
-  const [barView, setBarView] = useState<BarView>('all');
+  // 两张图各自维护视图，互不影响
+  const [trendView, setTrendView] = useState<BarView>('all');
+  const [changeView, setChangeView] = useState<BarView>('all');
   // 当前 hover 的具体色块（seriesName + dataIndex），为 null 表示在柱子空白处
   const hoveredBarItemRef = useRef<{ seriesName: string; dataIndex: number } | null>(null);
   // 离开色块后的延迟清空定时器：用于避免在相邻色块间隙处闪烁回"概览"
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 鼠标是否还在「资产趋势」图表范围内：离开后不再补发 showTip，
+  // 否则延迟的 showTip 会在弹窗 / 其他页面上重新弹出一个赖着不走的 tooltip
+  const pointerInTrendRef = useRef(false);
+  const trendChartRef = useRef<{
+    dispatchAction: (opts: Record<string, unknown>) => void;
+    getDom?: () => HTMLElement | undefined;
+  } | null>(null);
+  const unregisterTipsRef = useRef<Array<() => void>>([]);
 
   // 组件卸载时清理定时器
   useEffect(() => {
     return () => {
       if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+      unregisterTipsRef.current.forEach((off) => off());
+      unregisterTipsRef.current = [];
     };
   }, []);
+
+  /** 收掉「资产趋势」的手动 tooltip，并清掉待补发的定时器 */
+  const hideTrendTip = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    hoveredBarItemRef.current = null;
+    trendChartRef.current?.dispatchAction({ type: 'hideTip' });
+  };
 
   // ============ 堆叠柱状图 ============
   const barOption: EChartsOption = useMemo(() => {
     const { dates, categories, seriesData, totals, simplified } = processRecordLineData(
       recordLine,
-      barView,
+      trendView,
     );
     if (dates.length === 0) return {};
 
@@ -122,11 +169,12 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
     }
     const prevTotals = totals.map((_, i) => (i === 0 ? null : totals[i - 1]));
 
+    // 底边要同时容下 x 轴日期标签（>10 个点会倾斜）和底部图例，否则两者会叠在一起
     const baseGrid = {
-      left: 56,
-      right: 16,
+      left: 48,
+      right: 12,
       top: 16,
-      bottom: dates.length > 15 ? 64 : 48,
+      bottom: dates.length > 10 ? 86 : 64,
     };
 
     if (simplified) {
@@ -243,19 +291,6 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
               }
               html += `</div>`;
 
-              // 同时给出总资产环比：色块上只看到「该类别」的变化，
-              // 类别当天没变动时容易误判为「增幅为 0」
-              const totalPrev = prevTotals[idx];
-              if (totalPrev != null) {
-                const tDiff = +(total - totalPrev).toFixed(2);
-                if (Math.abs(tDiff) >= 0.01) {
-                  const tRate = totalPrev !== 0 ? ((tDiff / totalPrev) * 100).toFixed(1) : null;
-                  const tColor = tDiff > 0 ? '#FF3B30' : '#34C759';
-                  const tSign = tDiff > 0 ? '+' : '-';
-                  html += `<div style="font-size:11px;color:#8e8e93;margin-top:4px;padding-top:4px;border-top:1px solid rgba(0,0,0,0.06)">总资产：<span style="color:${tColor};font-weight:600">${tSign}${formatCurrencyCNY(Math.abs(tDiff))}${tRate != null ? `（${tSign}${Math.abs(+tRate)}%）` : ''}</span></div>`;
-                }
-              }
-
               return html;
             }
           }
@@ -295,6 +330,7 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
       legend: {
         type: 'scroll',
         bottom: 0,
+        padding: [0, 0, 4, 0],
         icon: 'circle',
         itemWidth: 10,
         itemHeight: 10,
@@ -310,7 +346,7 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
       yAxis: { type: 'value' },
       series,
     };
-  }, [recordLine, barView]);
+  }, [recordLine, trendView]);
 
   // ============ 资产增减（每期较上一期的总资产变化，红涨绿跌） ============
   // 按类别比变化会被「金额最大的那一项」压扁（一个 28 万的类别 vs 几千的类别），
@@ -318,7 +354,7 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
   const changeTrend = useMemo(() => {
     const { dates, categories, seriesData, totals } = processRecordLineData(
       recordLine,
-      barView,
+      changeView,
     );
     if (dates.length < 2) {
       return {
@@ -349,7 +385,7 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
     });
 
     return { dates, categories, seriesData, totals, diffs, contributors };
-  }, [recordLine, barView]);
+  }, [recordLine, changeView]);
 
   const changeOption: EChartsOption = useMemo(() => {
     const { dates, totals, diffs } = changeTrend;
@@ -428,7 +464,9 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
         axisLabel: {
           fontSize: 10,
           formatter: (value: number) =>
-            Math.abs(value) >= 10000 ? `${(value / 10000).toFixed(0)}万` : `${value}`,
+            Math.abs(value) >= 10000
+              ? `${Number((value / 10000).toFixed(1))}万`
+              : `${value}`,
         },
         splitLine: { lineStyle: { color: 'rgba(0,0,0,0.06)' } },
       },
@@ -489,9 +527,11 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
     const outerSeries: PieSeriesOption = {
       name: '资产类别',
       type: 'pie',
-      radius: ['58%', '82%'], // 更厚的外环
+      radius: ['54%', '78%'], // 更厚的外环（卡片变窄后收一点，给外圈标签留位置）
       center: ['50%', '50%'],
-      avoidLabelOverlap: false,
+      avoidLabelOverlap: true,
+      // 相邻的两个小切片（如基金 / 股票）外标签会指向同一处，叠字时自动隐藏一个
+      labelLayout: { hideOverlap: true },
       label: {
         show: true,
         position: 'outside',
@@ -501,14 +541,14 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
           return `${params.name}\n${pct}%`;
         },
         fontSize: 11,
-        lineHeight: 16,
+        lineHeight: 14,
         alignTo: 'labelLine',
-        edgeDistance: '8%',
+        edgeDistance: '6%',
       },
       labelLine: {
         show: true,
-        length: 8,
-        length2: 8,
+        length: 6,
+        length2: 6,
         smooth: true,
       },
       emphasis: {
@@ -529,7 +569,7 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
     const innerSeries: PieSeriesOption = {
       name: '资产明细',
       type: 'pie',
-      radius: ['42%', '54%'], // 更厚的内环，与外层间距缩小
+      radius: ['39%', '51%'], // 更厚的内环，与外层间距缩小
       center: ['50%', '50%'],
       avoidLabelOverlap: true,
       label: {
@@ -581,28 +621,35 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
 
   return (
     <section className="w-full">
-      <div className="max-w-6xl mx-auto px-4 md:px-6">
-        <div className="grid grid-cols-1 gap-4">
+      <div className="mx-auto max-w-6xl px-4 md:px-6">
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
           {/* 双层嵌套饼图 */}
-          <Card className="border-border/40 bg-white shadow-sm">
-            <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">资产类别</CardTitle>
+          <Card className="rounded-[20px] border-black/[0.06] bg-white shadow-none lg:col-span-5">
+            <CardHeader className="flex flex-row items-center justify-between px-5 pb-1 pt-4">
+              <CardTitle className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                资产类别
+              </CardTitle>
             </CardHeader>
-            <CardContent className="pt-0">
+            <CardContent className="px-2 pb-3 pt-0">
               {records.length === 0 ? (
-                <div className="h-[360px] flex items-center justify-center text-sm text-muted-foreground">
-                  暂无数据，请先添加资产记录
-                </div>
+                <EmptyChart
+                  icon={PieChart}
+                  title="还没有资产类别"
+                  hint="点右上角「记一笔」添加第一条资产"
+                />
               ) : (
                 <div className="relative">
                   <ReactECharts
                     option={nestedPieOption}
                     notMerge
-                    className="h-[360px] w-full"
+                    className="h-[300px] w-full"
+                    onChartReady={(instance) => {
+                      unregisterTipsRef.current.push(registerChartTip(instance));
+                    }}
                   />
-                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                    <span className="text-xs text-muted-foreground font-medium">总资产</span>
-                    <span className="text-xl md:text-2xl font-extrabold text-foreground mt-1 tabular-nums">
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                    <span className="text-[12px] font-medium text-black/35">总资产</span>
+                    <span className="mt-1 text-[18px] font-semibold tabular-nums tracking-[-0.02em] text-foreground">
                       {totalCNY >= 10000
                         ? `${(totalCNY / 10000).toFixed(2)}万`
                         : totalCNY.toFixed(0)}
@@ -614,18 +661,20 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
           </Card>
 
           {/* 堆叠柱状图 */}
-          <Card className="border-border/40 bg-white shadow-sm">
-            <CardHeader className="pb-2 flex flex-row items-center justify-between">
-              <CardTitle className="text-sm font-semibold">资产趋势</CardTitle>
-              <div className="flex items-center gap-0.5 bg-muted rounded-lg p-0.5">
+          <Card className="rounded-[20px] border-black/[0.06] bg-white shadow-none lg:col-span-7">
+            <CardHeader className="flex flex-row items-center justify-between px-5 pb-1 pt-4">
+              <CardTitle className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                资产趋势
+              </CardTitle>
+              <div className="flex items-center gap-0.5 rounded-full bg-black/[0.04] p-0.5">
                 {(['week', 'year', 'all'] as BarView[]).map((v) => (
                   <button
                     key={v}
-                    onClick={() => setBarView(v)}
-                    className={`px-3 py-1 text-xs rounded-md transition-colors ${
-                      barView === v
-                        ? 'bg-white text-foreground shadow-sm font-medium'
-                        : 'text-muted-foreground hover:text-foreground'
+                    onClick={() => setTrendView(v)}
+                    className={`rounded-full px-2.5 py-1 text-[12px] transition-colors ${
+                      trendView === v
+                        ? 'bg-white font-medium text-foreground shadow-sm'
+                        : 'text-black/45 hover:text-foreground'
                     }`}
                   >
                     {v === 'week' ? '周' : v === 'year' ? '月' : '全部'}
@@ -633,112 +682,140 @@ export default function ChartsSection({ records }: ChartsSectionProps) {
                 ))}
               </div>
             </CardHeader>
-            <CardContent className="pt-0">
+            <CardContent className="px-2 pb-3 pt-0">
               {recordLine.length === 0 ? (
-                <div className="h-[320px] flex items-center justify-center text-sm text-muted-foreground">
-                  暂无数据，请先添加资产记录
-                </div>
+                <EmptyChart
+                  icon={BarChart3}
+                  title="还没有快照"
+                  hint="每次记账都会留下一天的历史，趋势随后出现"
+                />
               ) : (
-                <ReactECharts
-                  option={barOption}
-                  className="h-[320px] w-full"
-                  notMerge
-                  onEvents={{
-                    mouseover: (
-                      params: {
-                        componentType?: string;
-                        seriesType?: string;
-                        seriesName?: string;
-                        dataIndex?: number;
-                        seriesIndex?: number;
-                      },
-                      instance: { dispatchAction: (opts: unknown) => void },
-                    ) => {
-                      // 进入新色块：取消待执行的"清空"定时器，防止间隙处闪烁
-                      if (hoverTimerRef.current) {
-                        clearTimeout(hoverTimerRef.current);
-                        hoverTimerRef.current = null;
-                      }
-                      if (
-                        params.componentType === 'series' &&
-                        params.seriesType === 'bar'
-                      ) {
-                        hoveredBarItemRef.current = {
-                          seriesName: params.seriesName!,
-                          dataIndex: params.dataIndex!,
-                        };
-                        instance?.dispatchAction({
-                          type: 'showTip',
-                          seriesIndex: params.seriesIndex,
-                          dataIndex: params.dataIndex,
-                        });
-                      }
-                    },
-                    mouseout: (
-                      params: { componentType?: string; dataIndex?: number },
-                      instance: { dispatchAction: (opts: unknown) => void },
-                    ) => {
-                      if (params.componentType === 'series') {
-                        // 延迟清空：若短时间内进入相邻色块，mouseover 会取消该定时器，
-                        // 只有鼠标真正离开柱子区域后才切回"概览"
+                // 鼠标离开整张图（去弹窗 / 切页 / 点别处）时立即收掉 tooltip：
+                // 否则手动 showTip 出来的 tooltip 会一直浮在所有内容之上
+                <div
+                  onMouseEnter={() => {
+                    pointerInTrendRef.current = true;
+                  }}
+                  onMouseLeave={() => {
+                    pointerInTrendRef.current = false;
+                    hideTrendTip();
+                  }}
+                >
+                  <ReactECharts
+                    option={barOption}
+                    className="h-[300px] w-full"
+                    notMerge
+                    onChartReady={(instance) => {
+                      trendChartRef.current = instance;
+                      unregisterTipsRef.current.push(registerChartTip(instance));
+                    }}
+                    onEvents={{
+                      mouseover: (
+                        params: {
+                          componentType?: string;
+                          seriesType?: string;
+                          seriesName?: string;
+                          dataIndex?: number;
+                          seriesIndex?: number;
+                        },
+                        instance: { dispatchAction: (opts: unknown) => void },
+                      ) => {
+                        // 能收到色块 mouseover，说明指针就在图里（兜住 mouseenter 未触发的场景）
+                        pointerInTrendRef.current = true;
+                        // 进入新色块：取消待执行的"清空"定时器，防止间隙处闪烁
                         if (hoverTimerRef.current) {
                           clearTimeout(hoverTimerRef.current);
-                        }
-                        const dataIndex = params.dataIndex;
-                        hoverTimerRef.current = setTimeout(() => {
                           hoverTimerRef.current = null;
-                          hoveredBarItemRef.current = null;
-                          if (dataIndex != null) {
-                            instance?.dispatchAction({
-                              type: 'showTip',
-                              seriesIndex: 0,
-                              dataIndex,
-                            });
+                        }
+                        if (
+                          params.componentType === 'series' &&
+                          params.seriesType === 'bar'
+                        ) {
+                          hoveredBarItemRef.current = {
+                            seriesName: params.seriesName!,
+                            dataIndex: params.dataIndex!,
+                          };
+                          instance?.dispatchAction({
+                            type: 'showTip',
+                            seriesIndex: params.seriesIndex,
+                            dataIndex: params.dataIndex,
+                          });
+                        }
+                      },
+                      mouseout: (
+                        params: { componentType?: string; dataIndex?: number },
+                        instance: { dispatchAction: (opts: unknown) => void },
+                      ) => {
+                        if (params.componentType === 'series') {
+                          // 延迟清空：若短时间内进入相邻色块，mouseover 会取消该定时器，
+                          // 只有鼠标真正离开柱子区域后才切回"概览"
+                          if (hoverTimerRef.current) {
+                            clearTimeout(hoverTimerRef.current);
                           }
-                        }, 120);
-                      }
-                    },
-                  }}
-                />
+                          const dataIndex = params.dataIndex;
+                          hoverTimerRef.current = setTimeout(() => {
+                            hoverTimerRef.current = null;
+                            hoveredBarItemRef.current = null;
+                            // 鼠标已离开图表范围就不再补发，避免 tooltip 赖在弹窗上层
+                            if (dataIndex != null && pointerInTrendRef.current) {
+                              instance?.dispatchAction({
+                                type: 'showTip',
+                                seriesIndex: 0,
+                                dataIndex,
+                              });
+                            }
+                          }, 120);
+                        }
+                      },
+                      globalout: () => {
+                        pointerInTrendRef.current = false;
+                        hideTrendTip();
+                      },
+                    }}
+                  />
+                </div>
               )}
             </CardContent>
           </Card>
 
           {/* 资产增减：每期较上一期的变化 */}
-          <Card className="border-border/40 bg-white shadow-sm">
-            <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
-              <CardTitle className="text-sm font-semibold">资产增减</CardTitle>
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-muted-foreground shrink-0 hidden sm:inline">
-                  较上一期
-                </span>
-                <div className="flex items-center gap-0.5 bg-muted rounded-lg p-0.5">
-                  {(['week', 'year', 'all'] as BarView[]).map((v) => (
-                    <button
-                      key={v}
-                      onClick={() => setBarView(v)}
-                      className={`px-3 py-1 text-xs rounded-md transition-colors ${
-                        barView === v
-                          ? 'bg-white text-foreground shadow-sm font-medium'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      {v === 'week' ? '周' : v === 'year' ? '月' : '全部'}
-                    </button>
-                  ))}
-                </div>
+          <Card className="rounded-[20px] border-black/[0.06] bg-white shadow-none lg:col-span-12">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 px-5 pb-1 pt-4">
+              <CardTitle className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                资产增减
+              </CardTitle>
+              <div className="flex items-center gap-0.5 rounded-full bg-black/[0.04] p-0.5">
+                {(['week', 'year', 'all'] as BarView[]).map((v) => (
+                  <button
+                    key={v}
+                    onClick={() => setChangeView(v)}
+                    className={`rounded-full px-2.5 py-1 text-[12px] transition-colors ${
+                      changeView === v
+                        ? 'bg-white font-medium text-foreground shadow-sm'
+                        : 'text-black/45 hover:text-foreground'
+                    }`}
+                  >
+                    {v === 'week' ? '周' : v === 'year' ? '月' : '全部'}
+                  </button>
+                ))}
               </div>
             </CardHeader>
-            <CardContent className="pt-0">
+            <CardContent className="px-2 pb-3 pt-0">
               {changeTrend.diffs.length === 0 ? (
-                <div className="h-[300px] flex items-center justify-center text-sm text-muted-foreground">
-                  至少需要两天的记录才能查看增减
-                </div>
+                <EmptyChart
+                  icon={Scale}
+                  title="还没有可对比的数据"
+                  hint="至少需要两天的记录才能看到增减"
+                  heightClass="h-[220px]"
+                />
               ) : (
                 <ReactECharts
                   option={changeOption}
                   notMerge
-                  className="h-[300px] w-full"
+                  className="h-[260px] w-full"
+                  onChartReady={(instance) => {
+                    unregisterTipsRef.current.push(registerChartTip(instance));
+                  }}
                 />
               )}
             </CardContent>

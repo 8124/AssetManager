@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
-import { DollarSign, Download } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { toast } from 'sonner';
-import { Button } from '@/components/ui/button';
 import { format } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
 import { localFileStore } from '@/store/localFileStore';
@@ -9,8 +8,10 @@ import { useExchangeRate } from '@/hooks/useExchangeRate';
 import LedgerSelector from '@/components/shared/LedgerSelector';
 
 /**
- * 顶部导航栏：Logo + 账本选择器 + 汇率显示 + 保存（下载 JSON 副本）。
- * 汇率由 useExchangeRate 每天自动更新，此处仅展示，不提供手动刷新。
+ * 顶部导航栏：品牌 + 账本选择器 + 汇率 + 保存（下载 JSON 副本）。
+ *
+ * 视觉：一条 56px 的极细横条，只靠一条发丝线和内容分层，不用阴影和彩色块，
+ * 让注意力落在下方的资产数字上（对齐 macOS 工具栏 + Claude 的克制排版）。
  */
 export default function AppHeader() {
   const { rateInfo } = useExchangeRate();
@@ -28,47 +29,42 @@ export default function AppHeader() {
     toast.success(`已保存为 JSON 文件：${fileName}`);
   };
 
+  // 汇率更新时间只在 hover 的 title 里给出，不在界面上占一行小字
   const updatedTime = format(rateInfo.updatedAt, 'MM-dd HH:mm', { locale: zhCN });
 
   return (
-    <header className="w-full border-b border-border/40 bg-white/70 backdrop-blur-xl sticky top-0 z-50">
-      <div className="max-w-6xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-3">
-        {/* 左侧：Logo + 账本选择器 */}
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="size-9 rounded-xl bg-[#007AFF] flex items-center justify-center shadow-sm shrink-0">
-            <DollarSign className="size-5 text-white" strokeWidth={2.5} />
+    <header className="sticky top-0 z-50 w-full border-b border-black/[0.06] bg-[#F7F7F5]/70 backdrop-blur-2xl">
+      <div className="mx-auto flex h-14 max-w-6xl items-center gap-2 px-4 md:px-6">
+        {/* 左：品牌标记 + 账本 */}
+        <div className="flex min-w-0 items-center gap-1">
+          <div className="mr-1 flex size-7 shrink-0 items-center justify-center rounded-[9px] bg-[#23231F] text-[12.5px] font-semibold leading-none text-white/90">
+            资
           </div>
-          <div className="flex flex-col min-w-0">
-            <LedgerSelector />
-            <p className="text-[11px] text-muted-foreground leading-tight truncate mt-0.5">
-              {localFileStore.getFileName()
-                ? `文件：${localFileStore.getFileName()}`
-                : '本地存储 · 隐私安全'}
-            </p>
-          </div>
+          <LedgerSelector />
         </div>
 
-        {/* 右侧：汇率 + 操作按钮 */}
-        <div className="flex items-center gap-2 shrink-0">
-          {/* 汇率信息（桌面端显示） */}
-          <div className="hidden sm:flex flex-col items-end">
-            <span className="text-xs font-medium text-foreground tabular-nums">
-              USD/CNY · {rateInfo.rate.toFixed(4)}
+        {/* 右：汇率 + 保存 */}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <div
+            className="flex h-8 items-center gap-1.5 rounded-full border border-black/[0.06] bg-white px-2 sm:px-2.5"
+            title={`USD/CNY 汇率，更新于 ${updatedTime}`}
+          >
+            <span className="text-[11px] font-medium text-black/35">USD/CNY</span>
+            <span className="text-[12px] font-semibold tabular-nums text-foreground">
+              {rateInfo.rate.toFixed(4)}
             </span>
-            <span className="text-[10px] text-muted-foreground">更新于 {updatedTime}</span>
           </div>
 
-          {/* 保存：下载 JSON 副本（走下载管理器，不产生 crswap） */}
-          <Button
-            size="icon"
-            variant="secondary"
-            className="rounded-full relative"
+          <button
             onClick={handleExport}
+            className={`flex size-8 items-center justify-center rounded-full transition-colors hover:bg-black/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]/40 ${
+              dirty ? 'text-[#D97A16]' : 'text-black/40 hover:text-foreground'
+            }`}
             aria-label="保存为 JSON 文件"
             title={dirty ? '有未保存改动，点击保存（下载 JSON 副本）' : '保存（下载 JSON 副本）'}
           >
-            <Download className="size-4" />
-          </Button>
+            <Download className="size-4" strokeWidth={1.8} />
+          </button>
         </div>
       </div>
     </header>

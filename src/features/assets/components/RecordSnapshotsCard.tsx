@@ -219,7 +219,7 @@ export default function RecordSnapshotsCard({ recordLine }: RecordSnapshotsCardP
                         {entry.date}
                       </span>
                       {isToday && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#007AFF]/10 text-[#007AFF] font-medium shrink-0">
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#007AFF]/10 text-[#007AFF] font-medium shrink-0">
                           今天
                         </span>
                       )}

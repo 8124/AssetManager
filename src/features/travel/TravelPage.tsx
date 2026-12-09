@@ -75,7 +75,7 @@ export default function TravelPage() {
   const countryTrips = countryOpen ? (byCountry.get(countryOpen) ?? []) : [];
 
   return (
-    <div className="bg-[#F2F2F7]">
+    <div className="relative">
       <AppHeader />
 
       <main className="py-5 md:py-6">
@@ -128,22 +128,22 @@ export default function TravelPage() {
           </div>
 
           {/* 世界地图 */}
-          <Card className="border-border/40 bg-white shadow-sm overflow-hidden">
-            <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
-              <CardTitle className="text-sm font-semibold flex items-center gap-2">
+          <Card className="rounded-[20px] border-black/[0.06] bg-white shadow-none overflow-hidden">
+            <CardHeader className="pb-1 pt-4 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-[13.5px] font-semibold tracking-[-0.01em] flex items-center gap-2">
                 世界地图
-                <span className="text-[11px] font-normal text-muted-foreground">
+                <span className="text-[12px] font-normal text-muted-foreground">
                   {stats.countryCount > 0 ? `去过 ${stats.countryCount} 个国家/地区` : '还没有旅行记录'}
                 </span>
               </CardTitle>
               {years.length > 1 && (
-                <div className="flex items-center gap-0.5 bg-muted rounded-lg p-0.5 overflow-x-auto">
+                <div className="flex items-center gap-0.5 bg-black/[0.04] rounded-full p-0.5 overflow-x-auto">
                   {['all', ...years].map((item) => (
                     <button
                       key={item}
                       type="button"
                       onClick={() => setYear(item)}
-                      className={`px-2.5 py-1 text-xs rounded-md transition-colors whitespace-nowrap ${
+                      className={`px-2.5 py-1 text-[12px] rounded-full transition-colors whitespace-nowrap ${
                         year === item
                           ? 'bg-white text-foreground shadow-sm font-medium'
                           : 'text-muted-foreground hover:text-foreground'
@@ -182,11 +182,11 @@ export default function TravelPage() {
           {/* 解析失败的提示 */}
           {errors.length > 0 && (
             <div className="rounded-xl border border-[#FF3B30]/20 bg-[#FF3B30]/5 px-3 py-2.5">
-              <p className="flex items-center gap-1.5 text-[11px] font-medium text-[#C40012]">
+              <p className="flex items-center gap-1.5 text-[12px] font-medium text-[#C40012]">
                 <AlertCircle className="size-3.5" />
                 以下文件没能读取
               </p>
-              <ul className="mt-1 space-y-0.5 pl-5 text-[11px] text-[#C40012]/80 list-disc">
+              <ul className="mt-1 space-y-0.5 pl-5 text-[12px] text-[#C40012]/80 list-disc">
                 {errors.map((item) => (
                   <li key={item.file}>
                     {item.file}：{item.message}
@@ -236,7 +236,7 @@ function TravelEmptyState({ needsPermission, canPick, onChoose, dirName, hint }:
         <span className="font-medium text-foreground">目的地+出发日期</span>（如 东京20260512.xlsx），
         回到本页即自动读取。老的「事项 / 费用 / 备注」表格也能直接读。
       </p>
-      {hint && <p className="mt-2 text-[11px] text-muted-foreground/80">{hint}</p>}
+      {hint && <p className="mt-2 text-[12px] text-muted-foreground/80">{hint}</p>}
       {needsPermission && canPick && (
         <Button size="sm" variant="secondary" className="mt-4" onClick={onChoose}>
           <FolderOpen className="size-3.5 mr-1.5" />

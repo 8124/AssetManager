@@ -214,12 +214,73 @@ export function computeYearChangeFromRecordLine(
   recordLine: IRecordLineEntry[],
   year = new Date().getFullYear(),
 ): number | null {
+  const range = getYearChangeRange(recordLine, year);
+  if (!range) return null;
+  return +(range.last.tolamount - range.first.tolamount).toFixed(2);
+}
+
+/**
+ * 计算"今年变化百分比"：
+ * (本年度最后一笔快照 − 第一笔快照) / 第一笔快照 × 100。
+ * 本年度少于 2 笔快照、或第一笔快照总额 ≤ 0 时返回 null（无法计算比例）。
+ */
+export function computeYearChangePctFromRecordLine(
+  recordLine: IRecordLineEntry[],
+  year = new Date().getFullYear(),
+): number | null {
+  const range = getYearChangeRange(recordLine, year);
+  if (!range || range.first.tolamount <= 0) return null;
+  const pct =
+    ((range.last.tolamount - range.first.tolamount) / range.first.tolamount) * 100;
+  return +pct.toFixed(1);
+}
+
+/** 「较上月」对比结果 */
+export interface IMonthOverMonthChange {
+  /** 对比基准快照的日期（上月最后一条记录） */
+  baseDate: string;
+  /** 金额变化（最新 − 基准），人民币 */
+  amount: number;
+  /** 百分比变化；基准总额 ≤ 0 时为 null */
+  pct: number | null;
+}
+
+/**
+ * 计算「较上月」变化：最新一笔快照 相对 上个月最后一条记录。
+ *
+ * 口径说明：不是「相对上一笔快照」，而是固定拿上月月末的那条记录做基准，
+ * 这样一个月内多次记账不会让这个数字变成「较前天」这种短期波动。
+ * 若上个月没有任何记录，则回退到当前月之前最近的一条快照（保证仍有可比数据）。
+ * 无最新快照、或当前月之前完全没有记录时返回 null。
+ */
+export function computePrevMonthChange(recordLine: IRecordLineEntry[]): IMonthOverMonthChange | null {
+  const entries = [...recordLine].sort((a, b) => a.date.localeCompare(b.date));
+  if (entries.length < 2) return null;
+
+  const latest = entries[entries.length - 1];
+  const currentMonth = latest.date.slice(0, 7);
+
+  // 当前月之前的最后一条记录 = 上个月的最后一条（上个月无记录时自然回退到更早的最近一条）
+  let base: IRecordLineEntry | null = null;
+  for (const entry of entries) {
+    if (entry.date.slice(0, 7) < currentMonth) base = entry;
+  }
+  if (!base) return null;
+
+  const amount = +(latest.tolamount - base.tolamount).toFixed(2);
+  const pct = base.tolamount > 0 ? +((amount / base.tolamount) * 100).toFixed(1) : null;
+  return { baseDate: base.date, amount, pct };
+}
+
+/** 取出本年度首尾两笔快照（按日期升序），不足 2 笔返回 null */
+function getYearChangeRange(
+  recordLine: IRecordLineEntry[],
+  year: number,
+): { first: IRecordLineEntry; last: IRecordLineEntry } | null {
   const prefix = String(year);
   const entries = recordLine
     .filter((e) => e.date.startsWith(prefix))
     .sort((a, b) => a.date.localeCompare(b.date));
   if (entries.length < 2) return null;
-  const first = entries[0];
-  const last = entries[entries.length - 1];
-  return +(last.tolamount - first.tolamount).toFixed(2);
+  return { first: entries[0], last: entries[entries.length - 1] };
 }
